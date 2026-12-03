@@ -3,7 +3,10 @@
 Reads the contract (``contract.py``), walks the data once, and writes
 ``entities.parquet`` (uid + one column per parameter) and ``artifacts.parquet`` (uid,
 type, file, dataset, index, shape, dtype, ...; a ``shared:`` axis is a row with no uid).
-Shape and dtype are captured here so registration never opens a file.
+Shape and dtype are captured here so registration never opens a file. For a ``batch``
+source with ``entity: file`` the schema metadata also carries ``rows`` and a field
+dictionary (``fields``: the row parameters and each artifact's per-row shape), which
+``register`` stamps on the dataset.
 
 Also the step that derives the catalog key: if the YAML has no ``key:``, slug(label) is
 written into it. Identity follows ADR-0007: parameter-value hash by default, provenance
@@ -147,10 +150,11 @@ def generate_manifests(yaml_path, output_dir=None, append=False):
     output_dir = Path(output_dir) if output_dir else manifest_dir(yaml_path, key)
     output_dir.mkdir(parents=True, exist_ok=True)
 
-    existing_uids = set()
+    existing_uids, old_fields = set(), {}
     ent_path, art_path = output_dir / "entities.parquet", output_dir / "artifacts.parquet"
     if append and ent_path.exists():
         existing_uids = set(pd.read_parquet(ent_path, columns=["uid"])["uid"])
+        old_fields = json.loads((pq.read_schema(ent_path).metadata or {}).get(b"fields", b"{}"))
         print(f"  append: {len(existing_uids)} existing entities will be skipped")
 
     tag, body = cfg.source.tag, cfg.source.body
@@ -179,6 +183,7 @@ def generate_manifests(yaml_path, output_dir=None, append=False):
         art_df = pd.concat([old_art, art_df], ignore_index=True)
         print(f"  merged: {len(old_ent)} existing + {len(ent_rows)} new entities")
 
+    per_file = tag == "batch" and body.entity == "file"
     meta = {
         b"generated_at": datetime.datetime.now(datetime.timezone.utc).isoformat().encode(),
         b"generator": b"tilewright",
@@ -191,13 +196,19 @@ def generate_manifests(yaml_path, output_dir=None, append=False):
         b"artifact_count": str(len(art_rows)).encode(),
         b"shared_count": str(len(shared_rows)).encode(),
     }
+    rows = ""
+    if per_file:
+        fields = _field_dictionary(cfg, art_df, walker.row_fields, old=old_fields)
+        meta[b"fields"] = json.dumps(fields).encode()
+        meta[b"rows"] = str(int(ent_df["rows"].sum())).encode()
+        rows = f" rows={meta[b'rows'].decode()}"
     for df, path in ((ent_df, ent_path), (art_df, art_path)):
         table = pa.Table.from_pandas(df, preserve_index=False)
         table = table.replace_schema_metadata({**(table.schema.metadata or {}), **meta})
         pq.write_table(table, path)
 
     print(f"dataset={key} entities={len(ent_df)} artifacts={len(art_rows)} "
-          f"shared={len(shared_rows)} -> {output_dir}")
+          f"shared={len(shared_rows)}{rows} -> {output_dir}")
     return str(ent_path), str(art_path)
 
 
@@ -334,11 +345,14 @@ def _attrs(obj, label_of=None, skip=()):
     return out
 
 
-def _read_params(container, spec: ParamsSpec, batch_size=None):
+def _read_params(container, spec: ParamsSpec, batch_size=None, describe=False):
     """One entity's (or one batch file's) parameters from its container.
 
     Returns ``(params, labels)``. ``params`` maps dotted keys (``instrument.Ei``) to values,
     or in batch mode to length-N arrays; ``labels`` are the fields' attribute labels.
+    With ``describe`` (batch mode, ``entity: file``) nothing is read: each 1-D parameter
+    maps to ``{"dataset": <HDF5 path>, "dtype": <numpy dtype>}`` and 0-dim datasets are
+    skipped, since they are the file's own parameters, not per-row ones.
     """
     groups = spec.groups or {"": spec.group or "/"}
     exclude = {p.strip("/") for p in spec.exclude}
@@ -382,10 +396,13 @@ def _read_params(container, spec: ParamsSpec, batch_size=None):
                 # 1-D dataset of length N > 1 is one value per row. With N == 1 a length-1
                 # dataset is both, and both readings give the one row the same value.
                 if obj.ndim == 0 or obj.size == 1:
+                    if describe:
+                        continue
                     val = _to_python(obj[()])
                     out[key] = np.full(batch_size, val) if batch_size else val
                 elif batch_size and obj.ndim == 1 and obj.shape[0] == batch_size:
-                    out[key] = obj[:]
+                    out[key] = ({"dataset": obj.name, "dtype": str(obj.dtype)} if describe
+                                else obj[:])
                 else:
                     continue
                 labels.update(_attrs(obj, label_of=key))
@@ -450,6 +467,7 @@ class _Walker:
         self.artifacts = cfg.artifacts
         self.existing = existing_uids
         self.root = Path(self.body.directory)
+        self.row_fields = OrderedDict()  # entity: file — the per-row parameters, described once
 
     def uid(self, params, provenance, where):
         if self.identity == Identity.params:
@@ -460,10 +478,12 @@ class _Walker:
             return _params_uid(self.key, params)
         return _uid(f"{self.key}:{provenance}")
 
-    def entity(self, uid, params, labels, provenance, source_group=None):
+    def entity(self, uid, params, labels, provenance, source_group=None, rows=None):
         row = OrderedDict(uid=uid)
         if source_group is not None:
             row["source_group"] = source_group
+        if rows is not None:
+            row["rows"] = rows
         row.update(params)
         row.update(labels)
         row["_provenance"] = provenance  # dropped before writing; used by collision report
@@ -497,8 +517,13 @@ class _Walker:
     # -- batch ---------------------------------------------------------------
 
     def batch(self, paths):
+        """``entity: row``: one entity per row, artifact shapes with the leading axis
+        dropped and the row in ``index``. ``entity: file``: one entity per file with its
+        full-shape artifacts, the row count in ``rows``, and the per-row parameters
+        described once (``row_fields``) rather than expanded."""
         ent_rows, art_rows = [], []
         spec = self.body.params
+        per_file = self.body.entity == "file"
         for h5_path in paths:
             rel = h5_path.relative_to(self.root).as_posix()
             fsize, fmtime = _file_fingerprint(h5_path)
@@ -517,7 +542,30 @@ class _Walker:
                         raise ValueError(f"{h5_path}: artifact {art.type!r} has {ds.shape[0]} "
                                          f"rows but {self.artifacts[0].type!r} has {n}; every "
                                          f"artifact's leading axis is the entity axis")
-                    art_info[art.type] = (ds.shape[1:], str(ds.dtype), _attrs(ds, label_of=""))
+                    shape = ds.shape if per_file else ds.shape[1:]
+                    art_info[art.type] = (shape, str(ds.dtype), _attrs(ds, label_of=""))
+                if per_file:
+                    params, labels = (_read_params(f, spec) if spec is not None
+                                      else ({}, {}))
+                    if "rows" in params:
+                        raise ValueError(f"{h5_path}: a parameter named 'rows' clashes with "
+                                         f"the row count 'entity: file' records under that "
+                                         f"name; exclude it or rename it in the file")
+                    if self.body.row_params is not None:
+                        described, _ = _read_params(f, self.body.row_params, batch_size=n,
+                                                    describe=True)
+                        self._record_row_fields(rel, described)
+                    uid = self.uid(params, rel, str(h5_path))
+                    if uid not in self.existing:
+                        ent_rows.append(self.entity(uid, params, labels, rel, rows=n))
+                        for art in self.artifacts:
+                            if art.type in art_info:
+                                shape, dtype, alabels = art_info[art.type]
+                                art_rows.append(_artifact_row(uid, art.type, rel, art.dataset,
+                                                              None, fsize, fmtime, shape, dtype,
+                                                              labels=alabels))
+                    print(f"  {h5_path.name}: 1 entity, {n} rows")
+                    continue
                 columns, labels = (_read_params(f, spec, batch_size=n)
                                    if spec is not None else ({}, {}))
                 for i in range(n):
@@ -535,6 +583,24 @@ class _Walker:
                                                       fsize, fmtime, shape, dtype, labels=alabels))
             print(f"  {h5_path.name}: {n} entities")
         return ent_rows, art_rows
+
+    def _record_row_fields(self, rel, described):
+        """The row parameters of one file; every file must describe the same set, since
+        a loader reads them by the names the dataset announces."""
+        if not self.row_fields:
+            self.row_fields.update(described)
+            self._row_fields_from = rel
+            return
+        if described == self.row_fields:
+            return
+        first, here = set(self.row_fields), set(described)
+        diffs = [f"only in {self._row_fields_from}: {sorted(first - here)}" if first - here else "",
+                 f"only in {rel}: {sorted(here - first)}" if here - first else "",
+                 "same names, different dtypes" if first == here else ""]
+        raise ValueError(f"row parameters differ between {self._row_fields_from} and {rel} "
+                         f"({'; '.join(d for d in diffs if d)}); every file must carry the "
+                         f"same row parameters. Exclude the odd ones under 'row_params', "
+                         f"or split the dataset.")
 
     # -- groups --------------------------------------------------------------
 
@@ -594,6 +660,27 @@ class _Walker:
             ent_rows.append(self.entity(uid, params, {}, i))  # row number, for the report
         print(f"  {path.name}: {len(ent_rows)} rows")
         return ent_rows
+
+
+def _field_dictionary(cfg, art_df, row_fields, old=None):
+    """What a consumer of a file-entity dataset needs before opening a file: one entry per
+    row parameter (``role``, HDF5 ``dataset``, ``dtype``) and per artifact (``role``, the
+    declared ``dataset``, the ``shape`` of one row when it is the same in every file, else
+    null, and ``dtype``). Written into both manifests' schema metadata as ``fields``;
+    ``register`` stamps it on the dataset container. Entries of a previous run
+    (``--append``) are kept.
+    """
+    fields = OrderedDict(old or {})
+    for name, info in row_fields.items():
+        fields[name] = {"role": "row_parameter", **info}
+    for spec in cfg.artifacts:
+        rows = art_df[(art_df["type"] == spec.type) & art_df["uid"].notna()]
+        shapes = {tuple(json.loads(s)[1:]) for s in rows["shape"]}
+        dtypes = set(rows["dtype"])
+        fields[spec.type] = {"role": "artifact", "dataset": spec.dataset,
+                             "shape": list(shapes.pop()) if len(shapes) == 1 else None,
+                             "dtype": dtypes.pop() if len(dtypes) == 1 else None}
+    return fields
 
 
 def _shared_axis_rows(paths, root, shared: list[SharedAxisSpec]):

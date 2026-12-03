@@ -86,6 +86,15 @@ class TestAccepted:
         t = load_dataset(table)[0]
         assert t.source.tag == "table" and t.source.identity == Identity.provenance
 
+    def test_batch_entity_file(self):
+        raw = files_cfg(source={"batch": {"directory": "/d", "pattern": "*.h5", "entity": "file",
+                                          "params": {"from": "attrs"},
+                                          "row_params": {"group": "/params"}}})
+        cfg, _ = load_dataset(raw)
+        assert cfg.source.body.entity == "file" and cfg.source.body.row_params.group == "/params"
+        default, _ = load_dataset(files_cfg(source={"batch": {"directory": "/d"}}))
+        assert default.source.body.entity == "row" and default.source.body.row_params is None
+
     def test_batch_params_null_forces_provenance(self):
         raw = files_cfg(source={"batch": {"directory": "/d", "params": None}})
         cfg, warnings = load_dataset(raw)
@@ -148,6 +157,15 @@ class TestRejected:
                                           "identity": "provenance"}}, artifacts=[])
         assert errors_of(raw) == ["source.table.identity is not a contract key"]
 
+    def test_row_params_need_file_entities(self):
+        raw = files_cfg(source={"batch": {"directory": "/d", "row_params": {"group": "/p"}}})
+        assert any("'row_params' applies only with 'entity: file'" in e for e in errors_of(raw))
+        raw = files_cfg(source={"batch": {"directory": "/d", "entity": "file",
+                                          "row_params": {"group": "/", "from": "attrs"}}})
+        assert any("'row_params' reads 1-D datasets" in e for e in errors_of(raw))
+        raw = files_cfg(source={"batch": {"directory": "/d", "entity": "sample"}})
+        assert any(e.startswith("source.batch.entity must be one of") for e in errors_of(raw))
+
     def test_drifted_key(self):
         errs = errors_of(files_cfg(key="OLD_NAME"))
         assert any("does not match slug(label) 'TEST_FILES'" in e for e in errs)
@@ -208,11 +226,19 @@ class TestKeyAndFingerprint:
         b, _ = load_dataset(raw)
         assert source_fingerprint(a) != source_fingerprint(b)
 
+    def test_fingerprint_sees_file_entities_but_not_the_default(self):
+        base = {"directory": "/d", "pattern": "*.h5"}
+        row, _ = load_dataset(files_cfg(source={"batch": base}))
+        explicit, _ = load_dataset(files_cfg(source={"batch": {**base, "entity": "row"}}))
+        per_file, _ = load_dataset(files_cfg(source={"batch": {**base, "entity": "file"}}))
+        assert source_fingerprint(row) == source_fingerprint(explicit)  # existing batches keep theirs
+        assert source_fingerprint(row) != source_fingerprint(per_file)
+
     # Computed on b268731. A contract change must not re-fingerprint an existing YAML: a
     # changed value here means registered datasets would be refused.
-    GOLDEN = {"batch": "2577590f34841be2", "files": "5dd61ef0e916076d",
-              "files_nexus": "05ba87a48b5c5ce7", "groups": "983ce13fccafbc8e",
-              "table": "fb36ed8c86a417f5"}
+    GOLDEN = {"batch": "2577590f34841be2", "batch_file_entities": "d4d2bb72d87895dc",
+              "files": "5dd61ef0e916076d", "files_nexus": "05ba87a48b5c5ce7",
+              "groups": "983ce13fccafbc8e", "table": "fb36ed8c86a417f5"}
 
     def test_fingerprint_of_every_example_is_pinned(self):
         found = {}
