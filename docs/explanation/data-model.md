@@ -106,26 +106,16 @@ chunk it touches, and each chunk spans 1,563 rows.
 So a `batch` source can say `entity: file`. Each file is then one entity: its parameters
 are the file's own (0-dim datasets, or attributes), its artifacts are the full stacked
 arrays, and its metadata carries `rows`, the length of the leading axis. The per-row
-parameters are not expanded. `row_params` says where they are, and the dataset's field
-dictionary (below) lists each one's HDF5 path and dtype. A loader asks the catalog for the
-files, their row counts and the fields, then reads the arrays itself, through the server a
-slab at a time or straight from the files. The entity is still the unit a query selects,
+parameters are not expanded. `row_params` says where they are, and the dataset's `fields`
+lists each one's HDF5 path and dtype beside each artifact's per-row shape
+([the field dictionary](../reference/manifest.md#the-field-dictionary)). A loader asks the
+catalog for the files, their row counts and the fields, then reads the arrays itself,
+through the server a slab at a time or straight from the files. The entity is still the unit a query selects,
 by `source_run` or any other per-file parameter; the row is the unit the loader selects.
 
 What is given up: nothing is searchable below the file. That is the point. The per-row
 values stay in the files, where the loader reads them in bulk, instead of in a catalog
 database that would hold them one row at a time.
-
-## The field dictionary
-
-A consumer of a dataset, a loader or an agent, needs to know what is in it before opening a
-file: which parameters an entity carries, which arrays, at what shape and dtype, and for
-file entities which per-row parameters sit inside. Each of those is the same for every
-entity, so it is recorded once. `tilewright manifest` builds a dictionary with one entry per
-parameter, row parameter, artifact and shared axis, and `register` stamps it on the dataset
-container as `fields` ([the Parquet manifest](../reference/manifest.md#the-field-dictionary)).
-It describes the dataset's shape, not its meaning: units, descriptions and axes are a later
-addition, and attribute labels stay on the entities for now.
 
 ## Two ways in
 

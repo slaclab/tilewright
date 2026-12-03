@@ -216,12 +216,11 @@ class TestBatch:
         fields = json.loads(meta[b"fields"])
         assert fields["alpha"] == {"role": "row_parameter", "dataset": "/params/alpha",
                                    "dtype": "float64"}
-        assert fields["beta"]["role"] == "row_parameter" and "seed" in fields
-        assert fields["seed"] == {"role": "parameter", "dtype": "int64"}   # 0-dim: the file's
+        assert fields["beta"]["role"] == "row_parameter"
+        assert "seed" not in fields                        # the file's own parameter
         assert fields["spectrum"] == {"role": "artifact", "dataset": "/spectra",
                                       "shape": [5, 2], "dtype": "float64"}  # one row's shape
-        assert fields["eloss"] == {"role": "shared", "dataset": "/eloss",
-                                   "shape": [5], "dtype": "float64"}
+        assert set(fields) == {"alpha", "beta", "spectrum"}
 
     def test_file_entities_ignore_row_params_unless_asked(self, tmp_path):
         cfg = batch_dataset(tmp_path)
@@ -349,31 +348,6 @@ class TestBatch:
 
 
 # ---------------------------------------------------------------------------
-
-class TestFieldDictionary:
-
-    def test_every_source_announces_its_fields(self, tmp_path):
-        run(tmp_path, files_dataset(tmp_path))
-        meta = pq.read_schema(tmp_path / "manifests" / "FILES_TEST" / "entities.parquet").metadata
-        fields = json.loads(meta[b"fields"])
-        assert fields["temperature"] == {"role": "parameter", "dtype": "float64"}
-        assert "temperature_units" not in fields          # a label of temperature, not a field
-        assert fields["spectrum"] == {"role": "artifact", "dataset": "/spectrum",
-                                      "shape": [4, 2], "dtype": "float32"}
-        assert fields["energy"] == {"role": "shared", "dataset": "/energy",
-                                    "shape": [4], "dtype": "float64"}
-        assert b"rows" not in meta                        # only entity: file counts rows
-
-    def test_a_shape_that_varies_is_null(self, tmp_path):
-        cfg = files_dataset(tmp_path)
-        with h5py.File(tmp_path / "runs" / "run_0.h5", "a") as f:
-            del f["spectrum"]
-            f.create_dataset("spectrum", data=np.zeros((9, 2), dtype="float32"))
-        run(tmp_path, cfg)
-        fields = json.loads(pq.read_schema(
-            tmp_path / "manifests" / "FILES_TEST" / "entities.parquet").metadata[b"fields"])
-        assert fields["spectrum"]["shape"] is None and fields["spectrum"]["dtype"] == "float32"
-
 
 # ---------------------------------------------------------------------------
 
@@ -830,9 +804,8 @@ class TestCli:
         assert main([str(yaml_path), "--append"]) == 0
         ent = pd.read_parquet(tmp_path / "manifests" / "FILES_TEST" / "entities.parquet")
         assert len(ent) == 4 and "merged: 3 existing + 1 new" in capsys.readouterr().out
-        fields = json.loads(pq.read_schema(
-            tmp_path / "manifests" / "FILES_TEST" / "entities.parquet").metadata[b"fields"])
-        assert fields["temperature"]["role"] == "parameter" and "spectrum" in fields
+        assert b"fields" not in pq.read_schema(
+            tmp_path / "manifests" / "FILES_TEST" / "entities.parquet").metadata
 
 
 # ---------------------------------------------------------------------------
