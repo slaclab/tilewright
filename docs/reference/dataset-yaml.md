@@ -70,7 +70,7 @@ One HDF5 file per entity.
 | `server_base_dir` | str | no |  | The same root as the Tiled server sees it, when its mount differs. Ignored for --upload. |
 | `identity` | <enum 'Identity | no | `params` | How entity uids are computed; see Identity. Write it only to override. |
 | `pattern` | str | no | `**/*.h5` | Glob for the entity files under 'directory'. |
-| `params` | mapping or `null` | no |  | Where the parameters live in each file; default: 0-dim datasets at the root. 'null' declares that entities have no parameters (identity becomes provenance). |
+| `params` | mapping or `null` | no |  | Where the parameters live in each file; default: the root. Only scalar datasets are parameters (see 'from'); any other member, a (6,) array say, is skipped without a message. 'null' declares that entities have no parameters (identity becomes provenance). |
 
 ### `source.batch`
 
@@ -85,7 +85,7 @@ Many entities stacked along axis 0 of each file's datasets. Entity i is row i, o
 | `identity` | <enum 'Identity | no | `params` | How entity uids are computed; see Identity. Write it only to override. |
 | `pattern` | str | no | `**/*.h5` | Glob for the batch files under 'directory'. |
 | `entity` | `row` \| `file` | no | `row` | What one entity is. 'row': entity i is row i of every artifact, so a file of N rows registers N entities. 'file': each file is one entity whose artifacts keep their leading axis, for data a loader streams file by file rather than queries row by row (millions of rows). Its row count is stamped as 'rows' and the per-row parameters are listed once, under 'row_params'. |
-| `params` | mapping | no |  | Group holding one 1-D dataset of length N per parameter (0-dim datasets are broadcast to every entity in the file). With 'entity: file', the file's own parameters, as for 'files': 0-dim datasets, or attributes with 'from: attrs'; 1-D datasets are not read. |
+| `params` | mapping or `null` | no |  | Where the parameters live in each file; default: the root. N is the file's leading axis (that of the first artifact). Only 1-D datasets of length N are per-entity values, one per row; 0-dim datasets are broadcast to every entity in the file; any other member, (N, 1) included, is skipped without a message. 'null' declares that entities have no parameters (identity becomes provenance). With 'entity: file', the file's own parameters, as for 'files': scalar datasets, or attributes with 'from: attrs'; 1-D datasets are not read. |
 | `row_params` | mapping or `null` | no |  | 'entity: file' only. Where the per-row parameters are: 1-D datasets of length N under the group ('recursive' to descend). They are not expanded into entities; each one's name, HDF5 path and dtype is recorded once in the dataset's field dictionary ('fields' in its metadata), so a loader finds them without a naming convention. |
 
 ### `source.groups`
@@ -99,7 +99,7 @@ One HDF5 group per entity inside each file.
 | `identity` | <enum 'Identity | no | `params` | How entity uids are computed; see Identity. Write it only to override. |
 | `pattern` | str | no | `**/*.h5` | Glob for the files under 'directory'. |
 | `entity_group` | str | no |  | Group whose subgroups are the entities ('/samples'). Default: the file's top-level groups. |
-| `params` | mapping or `null` | no |  | Where the parameters live, relative to each entity group; default: the entity group's own 0-dim datasets. 'null' declares none. |
+| `params` | mapping or `null` | no |  | Where the parameters live, relative to each entity group; default: the entity group itself. Only scalar datasets are parameters (see 'from'); any other member, a (6,) array say, is skipped without a message. 'null' declares none. |
 
 ### `source.table`
 
@@ -109,9 +109,8 @@ A sidecar table whose rows are the entities: for data Tiled cannot read.
 |---|---|---|---|---|
 | `directory` | str | **yes** |  | Absolute path of the data root on the machine that runs 'tilewright manifest' (and '--upload'). |
 | `server_base_dir` | str | no |  | The same root as the Tiled server sees it, when its mount differs. Ignored for --upload. |
-| `identity` | <enum 'Identity | no | `params` | How entity uids are computed; see Identity. Write it only to override. |
 | `path` | str | **yes** |  | Parquet or CSV file, relative to 'directory'. Every column becomes entity metadata. |
-| `id` | str | **yes** |  | Column whose value identifies a row; it is the entity's identity. |
+| `id` | str | **yes** |  | Column whose value identifies a row; it is the entity's identity and must be unique across rows. When no column is, add one to the table (system_id and tilt joined, say). Changing it re-keys every entity: delete the registered dataset, then register again. |
 | `locator` | mapping | no |  | Extra metadata rendered per row from '{column}' templates, e.g. {globus_url: 'https://.../{filename}'}. |
 
 ### `params`
@@ -125,7 +124,7 @@ labels, stored beside the value and never part of the identity.
 |---|---|---|---|---|
 | `group` | str | no |  | One HDF5 group whose fields become flat metadata keys. '/' is the container itself. Default '/' when neither 'group' nor 'groups' is given. |
 | `groups` | dict[str, str] | None | no |  | Several groups, keyed by the name each nests under: {instrument: /entry/instrument, sample: /entry/sample} -> metadata.instrument.Ei, metadata.sample.mass; queryable as Key('instrument.Ei'). |
-| `from` | `datasets` \| `attrs` | no | `datasets` | 'datasets': 0-dim datasets in the group are parameters (in 'batch', a 1-D dataset of length N is one value per entity). 'attrs': the group's HDF5 attributes are the parameters. |
+| `from` | `datasets` \| `attrs` | no | `datasets` | 'datasets': 0-dim and size-1 datasets (shape (1,), as NeXus writes scalars) in the group are parameters (in 'batch', a 1-D dataset of length N is one value per entity). 'attrs': the group's HDF5 attributes are the parameters. |
 | `recursive` | bool | no | `False` | Descend into subgroups, nesting one level per subgroup. |
 | `exclude` | list of str | no |  | HDF5 paths (same frame as the group paths) to skip: a JSON blob, say. Under 'from: attrs', an attribute's path is `<group path>/<attribute>`: `/operator_note` skips the root's attribute 'operator_note'. |
 
@@ -134,7 +133,9 @@ queryable as `Key("instrument.Ei") > 50`.
 
 ### `identity`
 
-How an entity's uid is computed (``source.<tag>.identity``).
+How an entity's uid is computed (``source.<tag>.identity``, for ``files``,
+    ``batch`` and ``groups``; a ``table`` has no ``identity`` key, its uid hashes its ``id``
+    column).
 
     - ``params`` (default) — sha256 of the parameter *values*. The same physics is the same
       entity across re-registration and file moves; two entities with identical
