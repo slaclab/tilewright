@@ -3,10 +3,9 @@
 Reads the contract (``contract.py``), walks the data once, and writes
 ``entities.parquet`` (uid + one column per parameter) and ``artifacts.parquet`` (uid,
 type, file, dataset, index, shape, dtype, ...; a ``shared:`` axis is a row with no uid).
-Shape and dtype are captured here so registration never opens a file. For a ``batch``
-source with ``entity: file`` the schema metadata also carries ``rows`` and a field
-dictionary (``fields``: the row parameters and each artifact's per-row shape), which
-``register`` stamps on the dataset.
+Shape and dtype are captured here so registration never opens a file. The schema
+metadata of both files carries a field dictionary (``fields``: one entry per parameter,
+row parameter, artifact and shared axis) that ``register`` stamps on the dataset.
 
 Also the step that derives the catalog key: if the YAML has no ``key:``, slug(label) is
 written into it. Identity follows ADR-0007: parameter-value hash by default, provenance
@@ -184,6 +183,8 @@ def generate_manifests(yaml_path, output_dir=None, append=False):
         print(f"  merged: {len(old_ent)} existing + {len(ent_rows)} new entities")
 
     per_file = tag == "batch" and body.entity == "file"
+    fields = _field_dictionary(cfg, ent_df, walker.label_keys, art_df, walker.row_fields,
+                               per_row=per_file, old=old_fields)
     meta = {
         b"generated_at": datetime.datetime.now(datetime.timezone.utc).isoformat().encode(),
         b"generator": b"tilewright",
@@ -195,11 +196,10 @@ def generate_manifests(yaml_path, output_dir=None, append=False):
         b"entity_count": str(len(ent_df)).encode(),
         b"artifact_count": str(len(art_rows)).encode(),
         b"shared_count": str(len(shared_rows)).encode(),
+        b"fields": json.dumps(fields).encode(),
     }
     rows = ""
     if per_file:
-        fields = _field_dictionary(cfg, art_df, walker.row_fields, old=old_fields)
-        meta[b"fields"] = json.dumps(fields).encode()
         meta[b"rows"] = str(int(ent_df["rows"].sum())).encode()
         rows = f" rows={meta[b'rows'].decode()}"
     for df, path in ((ent_df, ent_path), (art_df, art_path)):
@@ -467,6 +467,7 @@ class _Walker:
         self.artifacts = cfg.artifacts
         self.existing = existing_uids
         self.root = Path(self.body.directory)
+        self.label_keys = set()      # ``<field>_<attr>`` columns: labels, not parameters
         self.row_fields = OrderedDict()  # entity: file — the per-row parameters, described once
 
     def uid(self, params, provenance, where):
@@ -486,6 +487,7 @@ class _Walker:
             row["rows"] = rows
         row.update(params)
         row.update(labels)
+        self.label_keys.update(labels)
         row["_provenance"] = provenance  # dropped before writing; used by collision report
         return row
 
@@ -662,24 +664,42 @@ class _Walker:
         return ent_rows
 
 
-def _field_dictionary(cfg, art_df, row_fields, old=None):
-    """What a consumer of a file-entity dataset needs before opening a file: one entry per
-    row parameter (``role``, HDF5 ``dataset``, ``dtype``) and per artifact (``role``, the
-    declared ``dataset``, the ``shape`` of one row when it is the same in every file, else
-    null, and ``dtype``). Written into both manifests' schema metadata as ``fields``;
-    ``register`` stamps it on the dataset container. Entries of a previous run
-    (``--append``) are kept.
+def _dtype_name(series):
+    """A column's value type for the field dictionary: numpy's name for numbers, the
+    Python type of the first value otherwise (``str``, ``list``, ``bool``)."""
+    values = series.dropna()
+    if len(values) == 0:
+        return "null"
+    if series.dtype != object:
+        return str(series.dtype)
+    return type(values.iloc[0]).__name__
+
+
+def _field_dictionary(cfg, ent_df, label_keys, art_df, row_fields, per_row=False, old=None):
+    """One entry per field a consumer may ask for: ``role`` (parameter, row_parameter,
+    artifact, shared), ``dtype``, and for arrays the declared HDF5 path and the shape of
+    one entity's array (one row's, with ``entity: file``) when it is the same everywhere,
+    else null. Written into both manifests' schema metadata; ``register`` stamps it on
+    the dataset container as ``fields``. Entries of a previous run (``--append``) are kept.
     """
     fields = OrderedDict(old or {})
+    skip = {"uid", "source_group", "rows"} | set(label_keys)
+    for col in ent_df.columns:
+        if col in skip or col in fields:
+            continue
+        fields[col] = {"role": "parameter", "dtype": _dtype_name(ent_df[col])}
     for name, info in row_fields.items():
         fields[name] = {"role": "row_parameter", **info}
-    for spec in cfg.artifacts:
-        rows = art_df[(art_df["type"] == spec.type) & art_df["uid"].notna()]
-        shapes = {tuple(json.loads(s)[1:]) for s in rows["shape"]}
-        dtypes = set(rows["dtype"])
-        fields[spec.type] = {"role": "artifact", "dataset": spec.dataset,
-                             "shape": list(shapes.pop()) if len(shapes) == 1 else None,
-                             "dtype": dtypes.pop() if len(dtypes) == 1 else None}
+    for specs, role in ((cfg.artifacts, "artifact"), (cfg.shared, "shared")):
+        for spec in specs:
+            rows = art_df[(art_df["type"] == spec.type)
+                          & (art_df["uid"].isna() if role == "shared" else art_df["uid"].notna())]
+            shapes = {tuple(json.loads(s)[1:] if per_row and role == "artifact" else json.loads(s))
+                      for s in rows["shape"]}
+            dtypes = set(rows["dtype"])
+            fields[spec.type] = {"role": role, "dataset": spec.dataset,
+                                 "shape": list(shapes.pop()) if len(shapes) == 1 else None,
+                                 "dtype": dtypes.pop() if len(dtypes) == 1 else None}
     return fields
 
 

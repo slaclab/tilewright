@@ -38,8 +38,8 @@ file per entity), `batch` (stacked on axis 0), `groups` (one group per entity), 
 **Row parameter**: a 1-D dataset with one value per row of a file entity (`row_params`).
 Listed in the field dictionary, never expanded into entities.
 
-**Field dictionary**: `fields`, stamped on a file-entity dataset: one entry per row
-parameter and per artifact, with role, HDF5 path, dtype and one row's shape. What a
+**Field dictionary**: `fields`, stamped on the dataset: one entry per parameter, row
+parameter, artifact and shared axis, with role, dtype, HDF5 path and shape. What a
 consumer reads before opening a file.
 
 **Identity**: how an entity's uid is computed (ADR-0007). `params` (default): a hash of
