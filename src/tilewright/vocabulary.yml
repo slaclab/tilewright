@@ -111,3 +111,11 @@ producers:
     aliases: [PSANA]
   - id: pytorch
     aliases: [PyTorch, torch]
+
+# Namespace prefixes for the predicates of a dataset's `relations` (prov:wasDerivedFrom).
+# A predicate is `<prefix>:<term>` with a prefix listed here, or a full IRI; a prefix on
+# neither list registers as written, with a warning. The prefixes a dataset uses are
+# stamped on it as `relation_prefixes`, so its relations expand to IRIs without this file.
+prefixes:
+  prov: http://www.w3.org/ns/prov#
+  dcterms: http://purl.org/dc/terms/

@@ -28,7 +28,7 @@ dict**, not declared columns (ADR-0004).
 ### The contract
 
 **Dataset YAML**: the per-dataset file, `<data root>/.tilewright/datasets/<KEY>.yml`,
-declaring label, metadata, source, artifacts, shared. The authored input; the Parquet
+declaring label, metadata, source, artifacts, shared, relations. The authored input; the Parquet
 manifest is the output.
 
 **Source**: where entities come from, one of exactly four tags (ADR-0006): `files` (one
@@ -46,6 +46,12 @@ entity is the file. Derived, never authored. _Avoid_: row manifest, sidecar.
 **Field dictionary**: `fields`, stamped on the dataset: one entry per parameter, row
 parameter, artifact and shared axis, with role, dtype, HDF5 path and shape. What a
 consumer reads before opening a file.
+
+**Relation**: a link from a dataset to something else, `{predicate, object, properties}`:
+what it was derived from, what generated it, what it is part of. Read from a root
+attribute of the files (`relations.from_attr`) or declared in the YAML, merged, and
+stamped on the dataset as `relations`. Predicates are prefixed names from the vocabulary's
+`prefixes`. _Avoid_: lineage (ADR-0005 uses it for TileWright's own history), link.
 
 **Identity**: how an entity's uid is computed (ADR-0007). `params` (default): a hash of
 parameter values. `provenance`: a hash of file path plus row or group; forced when there

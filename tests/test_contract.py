@@ -336,10 +336,71 @@ def test_rows_is_not_a_shared_axis_name_beside_a_rows_table():
 
 
 # ---------------------------------------------------------------------------
+# relations
+# ---------------------------------------------------------------------------
+
+class TestRelations:
+    NI = "ni:///sha-256;hjwcCSZqU_SQSitsG56tXHwhPn62Kz9BfPdn_WLj-eY"
+
+    def test_declared_and_from_attr_are_accepted(self):
+        cfg, warnings = load_dataset(files_cfg(relations={
+            "from_attr": "relations",
+            "declared": [{"predicate": "prov:wasDerivedFrom", "object": self.NI,
+                          "properties": {"role": "prior"}},
+                         {"predicate": "http://purl.org/dc/terms/isPartOf",
+                          "object": "https://doi.org/10.1234/abc"}]}))
+        assert warnings == []
+        assert cfg.relations.from_attr == "relations"
+        assert cfg.relations.declared[0].properties == {"role": "prior"}
+
+    def test_an_unknown_prefix_warns_and_registers(self):
+        _, warnings = load_dataset(files_cfg(relations={"declared": [
+            {"predicate": "foaf:maker", "object": "https://orcid.org/0000-0002-1825-0097"}]}))
+        assert warnings == ["relations: prefix 'foaf:' is not in the vocabulary; predicates "
+                            "using it are registered as written (known: dcterms, prov)"]
+
+    @pytest.mark.parametrize("relations, message", [
+        ({}, "relations: needs 'from_attr', 'declared' or both"),
+        ({"declared": [{"predicate": "derived from", "object": NI}]},
+         "must be a prefixed name ('prov:used') or an IRI, with no spaces"),
+        ({"declared": [{"predicate": "prov:used", "object": "the prior"}]},
+         "object 'the prior' must be a prefixed name"),
+        ({"declared": [{"predicate": "prov:used"}]}, "relations.declared[0].object is required"),
+        ({"declared": [{"predicate": "prov:used", "object": NI, "note": "x"}]},
+         "relations.declared[0].note is not a contract key"),
+    ])
+    def test_malformed_relations_are_contract_errors(self, relations, message):
+        assert any(message in e for e in errors_of(files_cfg(relations=relations)))
+
+    def test_from_attr_needs_hdf5_files(self):
+        raw = {"label": "T", "metadata": dict(META),
+               "source": {"table": {"directory": "/d", "path": "t.csv", "id": "i"}},
+               "relations": {"from_attr": "relations"}}
+        assert any("a 'table' source has none" in e for e in errors_of(raw))
+        raw["relations"] = {"declared": [{"predicate": "prov:used", "object": self.NI}]}
+        load_dataset(raw)
+
+    def test_one_home_for_relations(self):
+        raw = files_cfg(relations={"from_attr": "relations"})
+        raw["metadata"]["relations"] = []
+        assert any("keep the top-level block" in e for e in errors_of(raw))
+
+    def test_merge_is_one_link_per_predicate_and_object(self):
+        from tilewright.contract import merge_relations
+        a = {"predicate": "prov:wasGeneratedBy", "object": "https://x/commit/1"}
+        merged = merge_relations([
+            {**a, "properties": {"dirty": False, "by": "first"}},
+            {"predicate": "prov:used", "object": self.NI},
+            {**a, "properties": {"dirty": True, "by": "second", "n": 2}}])
+        assert merged == [{**a, "properties": {"dirty": True, "by": "first", "n": 2}},
+                          {"predicate": "prov:used", "object": self.NI}]
+
+
+# ---------------------------------------------------------------------------
 # concept budget: growing the contract is a deliberate act
 # ---------------------------------------------------------------------------
 
 def test_concept_budget():
     assert set(DatasetConfig.model_fields) == TOP_LEVEL_KEYS == {
-        "label", "key", "metadata", "source", "artifacts", "shared"}
+        "label", "key", "metadata", "source", "artifacts", "shared", "relations"}
     assert SOURCE_TAGS == ("files", "batch", "groups", "table")

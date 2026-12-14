@@ -41,10 +41,14 @@ import pyarrow.parquet as pq
 from ruamel.yaml import YAML
 from ruamel.yaml.error import YAMLError
 
+from pydantic import ValidationError
+
 from .contract import (
-    ArtifactSpec, ContractError, DatasetConfig, Identity, ParamsSpec, SharedAxisSpec,
-    load_dataset, slugify_key, source_fingerprint,
+    ArtifactSpec, ContractError, DatasetConfig, Identity, ParamsSpec, Relation,
+    SharedAxisSpec, load_dataset, merge_relations, render_errors, slugify_key,
+    source_fingerprint,
 )
+from .vocabulary import check_relations, load_vocabulary, prefix_of, relation_prefixes
 from .utils import ARTIFACT_STANDARD_COLS
 
 # Column order of artifacts.parquet; any further column is metadata on the array node.
@@ -179,6 +183,7 @@ def generate_manifests(yaml_path, output_dir=None, append=False):
                              f"run 'tilewright manifest' without --append to build it")
         rows_table = _RowsTable(rows_path, keep=rows_path if append and existing_uids else None)
     walker = _Walker(cfg, existing_uids, rows_table)
+    files = []
     if tag == "table":
         ent_rows, art_rows, shared_rows = walker.table(), [], []
     else:
@@ -217,6 +222,13 @@ def generate_manifests(yaml_path, output_dir=None, append=False):
         b"shared_count": str(len(shared_rows)).encode(),
         b"fields": json.dumps(fields).encode(),
     }
+    if cfg.relations is not None:
+        relations, prefixes = _relations(cfg, files, Path(body.directory))
+        meta[b"relations"] = json.dumps(relations).encode()
+        meta[b"relation_prefixes"] = json.dumps(prefixes).encode()
+        print(f"  relations: {len(relations)}"
+              + (f" (read from @{cfg.relations.from_attr} of {len(files)} files)"
+                 if cfg.relations.from_attr else ""))
     rows = ""
     if per_file:
         meta[b"rows"] = str(int(ent_df["rows"].sum())).encode()
@@ -235,6 +247,42 @@ def generate_manifests(yaml_path, output_dir=None, append=False):
     print(f"dataset={key} entities={len(ent_df)} artifacts={len(art_rows)} "
           f"shared={len(shared_rows)}{rows} -> {output_dir}")
     return str(ent_path), str(art_path)
+
+
+def _relations(cfg, files, root):
+    """The dataset's relations and the vocabulary prefixes they use.
+
+    Those each file carries in its ``relations.from_attr`` root attribute (a JSON list),
+    then the YAML's ``declared`` ones, merged to one link per predicate and object. A file
+    whose attribute is not a list of valid relations is a data error naming the file.
+    """
+    spec, found = cfg.relations, []
+    for h5_path in files if spec.from_attr else []:
+        rel = h5_path.relative_to(root).as_posix()
+        with h5py.File(h5_path, "r") as f:
+            if spec.from_attr not in f.attrs:
+                continue
+            raw = f.attrs[spec.from_attr]
+        try:
+            entries = json.loads(raw.decode() if isinstance(raw, bytes) else str(raw))
+            if not isinstance(entries, list):
+                raise ValueError("not a list")
+            found += [Relation.model_validate(e).model_dump(exclude_defaults=True)
+                      for e in entries]
+        except ValidationError as e:
+            raise ValueError(f"{rel}: attribute '{spec.from_attr}' holds an invalid "
+                             f"relation: {'; '.join(render_errors(e))}") from None
+        except ValueError as e:
+            raise ValueError(f"{rel}: attribute '{spec.from_attr}' must be a JSON list of "
+                             f"{{predicate, object, properties}} ({e})") from None
+    vocab = load_vocabulary()
+    for w in check_relations(found, vocab):
+        print(f"  note: {w}")
+    relations = merge_relations(found + [r.model_dump(exclude_defaults=True)
+                                         for r in spec.declared])
+    known = relation_prefixes(vocab)
+    used = {prefix_of(r["predicate"]) for r in relations}
+    return relations, {p: iri for p, iri in known.items() if p in used}
 
 
 def _find_files(directory, pattern):
@@ -558,6 +606,14 @@ class _Walker:
         self.artifacts = cfg.artifacts
         self.existing = existing_uids
         self.root = Path(self.body.directory)
+        # The root attribute relations are read from is not also a parameter of the file.
+        # A copy: the fingerprint is taken from the spec as written.
+        self.params = getattr(self.body, "params", None)
+        from_attr = cfg.relations.from_attr if cfg.relations is not None else None
+        if (from_attr and self.params is not None and self.params.from_ == "attrs"
+                and cfg.source.tag in ("files", "batch")):
+            self.params = self.params.model_copy(
+                update={"exclude": [*self.params.exclude, f"/{from_attr}"]})
         self.label_keys = set()      # ``<field>_<attr>`` columns: labels, not parameters
         self.row_fields = OrderedDict()  # entity: file — the per-row parameters, described once
 
@@ -586,7 +642,7 @@ class _Walker:
 
     def files(self, paths):
         ent_rows, art_rows = [], []
-        spec = self.body.params
+        spec = self.params
         for i, h5_path in enumerate(paths):
             rel = h5_path.relative_to(self.root).as_posix()
             with h5py.File(h5_path, "r") as f:
@@ -615,7 +671,7 @@ class _Walker:
         full-shape artifacts, the row count in ``rows``, and the per-row parameters
         described once (``row_fields``) rather than expanded."""
         ent_rows, art_rows = [], []
-        spec = self.body.params
+        spec = self.params
         per_file = self.body.entity == "file"
         for h5_path in paths:
             rel = h5_path.relative_to(self.root).as_posix()
@@ -702,7 +758,7 @@ class _Walker:
 
     def groups(self, paths):
         ent_rows, art_rows = [], []
-        spec = self.body.params
+        spec = self.params
         base = (self.body.entity_group or "").strip("/")
         for h5_path in paths:
             rel = h5_path.relative_to(self.root).as_posix()

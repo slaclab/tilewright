@@ -332,6 +332,65 @@ class TestBatch:
         assert main([str(yaml_path), "--append"]) == 1
         assert "without --append" in capsys.readouterr().err
 
+    def _with_relations(self, tmp_path):
+        """The batch dataset as file entities whose files carry a `relations` attribute."""
+        cfg = batch_dataset(tmp_path)
+        cfg["source"]["batch"].update(entity="file", params={"group": "/", "from": "attrs"})
+        cfg["relations"] = {"from_attr": "relations"}
+        prior = {"predicate": "prov:wasDerivedFrom", "object": "ni:///sha-256;abc",
+                 "properties": {"role": "prior"}}
+        for b in range(2):
+            with h5py.File(tmp_path / "sim" / f"batch_{b}" / "sim.h5", "a") as f:
+                f.attrs["content_id"] = f"c{b}"
+                f.attrs["relations"] = json.dumps([prior, {
+                    "predicate": "prov:wasGeneratedBy", "object": f"https://x/commit/{b}"}])
+        return cfg, prior
+
+    def test_relations_are_read_from_the_files_and_merged(self, tmp_path, capsys):
+        cfg, prior = self._with_relations(tmp_path)
+        cfg["relations"]["declared"] = [{"predicate": "dcterms:isPartOf", "object": "urn:x:set"}]
+        ent, _ = run(tmp_path, cfg)
+        assert "relations" not in ent.columns and sorted(ent["content_id"]) == ["c0", "c1"]
+        meta = pq.read_schema(tmp_path / "manifests" / "BATCH_TEST" / "entities.parquet").metadata
+        assert json.loads(meta[b"relations"]) == [
+            prior,
+            {"predicate": "prov:wasGeneratedBy", "object": "https://x/commit/0"},
+            {"predicate": "prov:wasGeneratedBy", "object": "https://x/commit/1"},
+            {"predicate": "dcterms:isPartOf", "object": "urn:x:set"}]
+        assert json.loads(meta[b"relation_prefixes"]) == {
+            "prov": "http://www.w3.org/ns/prov#", "dcterms": "http://purl.org/dc/terms/"}
+        assert "relations: 4 (read from @relations of 2 files)" in capsys.readouterr().out
+
+    def test_relations_do_not_change_the_fingerprint_or_need_every_file(self, tmp_path):
+        cfg, prior = self._with_relations(tmp_path)
+        with h5py.File(tmp_path / "sim" / "batch_1" / "sim.h5", "a") as f:
+            del f.attrs["relations"]
+        run(tmp_path, cfg)
+        path = tmp_path / "manifests" / "BATCH_TEST" / "entities.parquet"
+        with_rel = pq.read_schema(path).metadata
+        assert len(json.loads(with_rel[b"relations"])) == 2
+        del cfg["relations"]
+        cfg["source"]["batch"]["params"]["exclude"] = ["/relations"]
+        run(tmp_path, cfg, name="ds2")
+        plain = pq.read_schema(path).metadata
+        assert b"relations" not in plain
+        cfg["source"]["batch"]["params"].pop("exclude")
+        cfg["relations"] = {"from_attr": "relations"}
+        from tilewright.contract import load_dataset, source_fingerprint
+        assert with_rel[b"fingerprint"] == source_fingerprint(load_dataset(cfg)[0]).encode()
+
+    @pytest.mark.parametrize("value, message", [
+        ("not json", "must be a JSON list"),
+        ('{"predicate": "prov:used"}', "must be a JSON list"),
+        ('[{"predicate": "prov:used"}]', "holds an invalid relation: object is required"),
+    ])
+    def test_a_bad_relations_attribute_names_the_file(self, tmp_path, value, message):
+        cfg, _ = self._with_relations(tmp_path)
+        with h5py.File(tmp_path / "sim" / "batch_1" / "sim.h5", "a") as f:
+            f.attrs["relations"] = value
+        with pytest.raises(ValueError, match=r"batch_1/sim.h5: attribute 'relations' " + message):
+            run(tmp_path, cfg)
+
     def test_shared_axis_must_agree_across_files(self, tmp_path):
         cfg = batch_dataset(tmp_path)
         with h5py.File(tmp_path / "sim" / "batch_1" / "sim.h5", "a") as f:

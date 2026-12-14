@@ -7,6 +7,9 @@ It lives in `src/tilewright/vocabulary.yml` and defines canonical ids, plus alia
 them, for seven facets: `method`, `material`, `producer`, `project`, `proposal`,
 `facility`, `data_type`. Which *fields* exist is defined once, in the contract, not here.
 
+It also holds `prefixes`, the namespaces a dataset's [relations](relations.md) may use in
+their predicates (`prov:`, `dcterms:`), under the same rule: an unlisted prefix warns.
+
 ## Warnings, not rejections
 
 An unknown value warns and validates. Your dataset onboards either way.

@@ -4,8 +4,8 @@ These pydantic models are the **contract surface**. An agent or a person learns 
 dataset YAML may contain by reading this file (or the reference page generated from it),
 never by reading the generator. Every field carries a ``description``.
 
-Shape (ADR-0006): the top level is exactly ``label, key, metadata, source, artifacts,
-shared``. ``source`` is a tagged union — one of ``files | batch | groups | table`` — and each
+Shape (ADR-0006): the top level is exactly ``label, key, metadata, source,
+artifacts, shared, relations``. ``source`` is a tagged union — one of ``files | batch | groups | table`` — and each
 tag owns only the keys that make sense for it, so an illegal combination cannot be written.
 Closed sections ``forbid`` unknown keys; ``metadata`` allows any extra key (it becomes a
 queryable facet). Values of the vocabulary facets are soft-checked in ``vocabulary.py``
@@ -21,11 +21,12 @@ import hashlib
 import json
 import re
 from enum import Enum
-from typing import Literal
+from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
 
-TOP_LEVEL_KEYS = frozenset({"label", "key", "metadata", "source", "artifacts", "shared"})
+TOP_LEVEL_KEYS = frozenset({"label", "key", "metadata", "source", "artifacts", "shared",
+                            "relations"})
 SOURCE_TAGS = ("files", "batch", "groups", "table")
 
 
@@ -394,6 +395,82 @@ class SharedAxisSpec(BaseModel):
     )
 
 
+class Relation(BaseModel):
+    """One link from this dataset to something else: what it was derived from, what
+    generated it, what it is a part of."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    predicate: str = Field(
+        min_length=1,
+        description="How the dataset relates to the object: a prefixed name whose prefix "
+        "is in the vocabulary ('prov:wasDerivedFrom', 'dcterms:isPartOf') or a full IRI. "
+        "An unknown prefix warns.",
+    )
+    object: str = Field(
+        min_length=1,
+        description="What it relates to, as an IRI: a content name "
+        "('ni:///sha-256;...'), a commit or DOI URL, another dataset's identifier.",
+    )
+    properties: dict[str, Any] = Field(
+        default_factory=dict,
+        description="Anything that qualifies the link ({role: prior, path: ...}); kept "
+        "as written.",
+    )
+
+    @model_validator(mode="after")
+    def _names(self):
+        for what in ("predicate", "object"):
+            value = getattr(self, what)
+            if ":" not in value or any(c.isspace() for c in value):
+                raise ValueError(f"{what} {value!r} must be a prefixed name ('prov:used') "
+                                 f"or an IRI, with no spaces")
+        return self
+
+
+class RelationsSpec(BaseModel):
+    """What the dataset is related to. Relations are best written where the
+    data are made, so they can be read from the files (``from_attr``); ``declared`` adds
+    those the files do not carry. Both are merged, one link per predicate and object, and
+    stamped on the dataset as ``relations``."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    from_attr: str | None = Field(
+        default=None,
+        min_length=1,
+        description="Name of an attribute at the root of each data file holding the "
+        "file's relations as a JSON list of {predicate, object, properties}. Read from "
+        "every file and merged; a file without it adds none. The attribute is not read "
+        "as a parameter. Not for a 'table' source.",
+    )
+    declared: list[Relation] = Field(
+        default_factory=list,
+        description="Relations written here, for data whose files carry none.",
+    )
+
+    @model_validator(mode="after")
+    def _something(self):
+        if self.from_attr is None and not self.declared:
+            raise ValueError("needs 'from_attr', 'declared' or both")
+        return self
+
+
+def merge_relations(relations):
+    """One link per (predicate, object) from a list of relation dicts, in first-seen
+    order. Properties are merged key by key: a flag that is true anywhere is true, any
+    other disagreement keeps the first value."""
+    merged = {}
+    for r in relations:
+        link = merged.setdefault((r["predicate"], r["object"]),
+                                 {"predicate": r["predicate"], "object": r["object"]})
+        for k, v in (r.get("properties") or {}).items():
+            props = link.setdefault("properties", {})
+            if k not in props or (v is True and props[k] is False):
+                props[k] = v
+    return list(merged.values())
+
+
 _MIGRATION = {
     "data": "the contract changed: 'data' and 'parameters' are now one 'source' block with "
             "one tag (files | batch | groups | table); see the YAML reference, Migration",
@@ -406,7 +483,7 @@ _MIGRATION = {
 
 class DatasetConfig(BaseModel):
     """A dataset YAML. Top-level keys are exactly label, key, metadata, source, artifacts,
-    shared."""
+    shared, relations."""
 
     model_config = ConfigDict(extra="forbid")
 
@@ -431,6 +508,11 @@ class DatasetConfig(BaseModel):
         default_factory=list,
         description="Arrays shared by every entity, registered once under the dataset.",
     )
+    relations: RelationsSpec | None = Field(
+        default=None,
+        description="What the dataset is related to: read from the files, declared here, "
+        "or both.",
+    )
 
     @model_validator(mode="before")
     @classmethod
@@ -453,6 +535,15 @@ class DatasetConfig(BaseModel):
                 raise ValueError("a 'table' source has no readable arrays: remove 'artifacts'")
         elif not self.artifacts:
             raise ValueError("'artifacts' needs at least one entry")
+        if self.relations is not None:
+            if self.relations.from_attr and self.source.tag == "table":
+                raise ValueError("relations.from_attr reads HDF5 files; a 'table' source "
+                                 "has none, so write its relations under 'declared'")
+            clash = sorted({"relations", "relation_prefixes"}
+                           & set(self.metadata.model_extra or {}))
+            if clash:
+                raise ValueError(f"metadata.{clash[0]} and the top-level 'relations' both "
+                                 f"set the dataset's relations: keep the top-level block")
         if (getattr(self.source.body, "row_params", None) is not None
                 and any(s.type == "rows" for s in self.shared)):
             raise ValueError("a shared axis cannot be named 'rows' when 'row_params' is "
@@ -539,7 +630,7 @@ def load_dataset(raw):
     before validation, so the mapping the caller holds (and may write back) is
     normalized. Raises ``ContractError`` carrying every problem.
     """
-    from .vocabulary import check, load_vocabulary, resolve_aliases
+    from .vocabulary import check, check_relations, load_vocabulary, resolve_aliases
 
     if not isinstance(raw, dict):
         raise ContractError(["the YAML must be a mapping at the top level"])
@@ -549,7 +640,10 @@ def load_dataset(raw):
         cfg = DatasetConfig.model_validate(raw)
     except ValidationError as exc:
         raise ContractError(render_errors(exc)) from None
-    return cfg, messages + check(cfg.metadata.model_dump(by_alias=True), vocab)
+    messages += check(cfg.metadata.model_dump(by_alias=True), vocab)
+    if cfg.relations is not None:
+        messages += check_relations([r.model_dump() for r in cfg.relations.declared], vocab)
+    return cfg, messages
 
 
 def source_fingerprint(cfg: DatasetConfig):

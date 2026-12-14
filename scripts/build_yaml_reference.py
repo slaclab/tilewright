@@ -29,6 +29,8 @@ def _type(annotation):
             "list[ArtifactSpec]": "list", "list[SharedAxisSpec]": "list",
             "ParamsSpec | None": "mapping or `null`", "ParamsSpec": "mapping",
             "DatasetMetadata": "mapping", "Source": "mapping",
+            "RelationsSpec | None": "mapping", "list[Relation]": "list",
+            "dict[str, Any]": "mapping",
             "FilesSource | None": "mapping", "BatchSource | None": "mapping",
             "GroupsSource | None": "mapping", "TableSource | None": "mapping",
             "Identity": "`params` \\| `provenance`"}.get(text, text)
@@ -82,6 +84,7 @@ source:
     ...
 artifacts: [{{type, dataset}}, ...]
 shared: [{{type, dataset}}, ...]     # optional
+relations: {{from_attr, declared}}   # optional
 ```
 
 Unknown keys are rejected everywhere except inside `metadata`, where any key becomes a
@@ -136,6 +139,19 @@ Arrays identical for every entity, registered once as array children of the data
 container and announced on its metadata as `shared_dataset_<type>`.
 
 {table(contract.SharedAxisSpec)}
+
+## `relations`
+
+What the dataset is related to: what it was derived from, what generated it, what it is
+part of ([relations](../explanation/relations.md)). Read from the files, declared in the
+YAML, or both; merged to one link per predicate and object and stamped on the dataset
+container as `relations`, with the vocabulary prefixes they use as `relation_prefixes`.
+
+{table(contract.RelationsSpec)}
+
+Each relation, in the files' attribute and under `declared`:
+
+{table(contract.Relation)}
 
 ## Migration from the `data:` / `parameters:` contract
 

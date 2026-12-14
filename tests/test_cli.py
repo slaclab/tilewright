@@ -37,6 +37,14 @@ def test_manifest_stamps_come_from_the_schema_metadata(tmp_path):
         {b"fields": json.dumps(fields).encode(), b"rows": b"42"})
     pq.write_table(table, tmp_path / "entities.parquet")
     assert _manifest_stamps(tmp_path / "entities.parquet") == {"fields": fields, "rows": 42}
+    relations = [{"predicate": "prov:used", "object": "ni:///sha-256;abc"}]
+    prefixes = {"prov": "http://www.w3.org/ns/prov#"}
+    table = pa.table({"uid": ["a"]}).replace_schema_metadata(
+        {b"relations": json.dumps(relations).encode(),
+         b"relation_prefixes": json.dumps(prefixes).encode()})
+    pq.write_table(table, tmp_path / "rel.parquet")
+    assert _manifest_stamps(tmp_path / "rel.parquet") == {
+        "relations": relations, "relation_prefixes": prefixes}
     pq.write_table(pa.table({"uid": ["a"]}), tmp_path / "old.parquet")
     assert _manifest_stamps(tmp_path / "old.parquet") == {}   # a manifest from before
 
