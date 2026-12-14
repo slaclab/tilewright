@@ -4,8 +4,8 @@ These pydantic models are the **contract surface**. An agent or a person learns 
 dataset YAML may contain by reading this file (or the reference page generated from it),
 never by reading the generator. Every field carries a ``description``.
 
-Shape (ADR-0006): the top level is exactly ``label, key, metadata, source, artifacts,
-shared``. ``source`` is a tagged union — one of ``files | batch | groups | table`` — and each
+Shape (ADR-0006): the top level is exactly ``label, key, metadata, source,
+artifacts, shared, relations``. ``source`` is a tagged union — one of ``files | batch | groups | table`` — and each
 tag owns only the keys that make sense for it, so an illegal combination cannot be written.
 Closed sections ``forbid`` unknown keys; ``metadata`` allows any extra key (it becomes a
 queryable facet). Values of the vocabulary facets are soft-checked in ``vocabulary.py``
@@ -21,11 +21,12 @@ import hashlib
 import json
 import re
 from enum import Enum
-from typing import Literal
+from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
 
-TOP_LEVEL_KEYS = frozenset({"label", "key", "metadata", "source", "artifacts", "shared"})
+TOP_LEVEL_KEYS = frozenset({"label", "key", "metadata", "source", "artifacts", "shared",
+                            "relations"})
 SOURCE_TAGS = ("files", "batch", "groups", "table")
 
 
@@ -76,7 +77,8 @@ class DatasetMetadata(BaseModel):
     )
     data_type: str = Field(
         min_length=1,
-        description="'simulation', 'experimental' or 'benchmark'. Vocabulary facet.",
+        description="What produced the data, e.g. 'simulation' or 'experimental'; the ids "
+        "are 'data_types' in vocabulary.yml. Vocabulary facet.",
     )
     material: str = Field(
         min_length=1,
@@ -133,7 +135,8 @@ class ParamsSpec(BaseModel):
     group: str | None = Field(
         default=None,
         description="One HDF5 group whose fields become flat metadata keys. '/' is the "
-        "container itself. Default '/' when neither 'group' nor 'groups' is given.",
+        "entity's own container: the file's root under 'files' and 'batch', the entity "
+        "group under 'groups'. Default '/' when neither 'group' nor 'groups' is given.",
     )
     groups: dict[str, str] | None = Field(
         default=None,
@@ -227,11 +230,21 @@ class FilesSource(_HDF5SourceBase):
 
 
 class BatchSource(_HDF5SourceBase):
-    """Many entities stacked along axis 0 of each file's datasets; entity i is row i."""
+    """Many entities stacked along axis 0 of each file's datasets. Entity i is row i, or
+    with ``entity: file`` each file is one entity that keeps its rows (the data model
+    page, "An entity is a slice, or a file")."""
 
     pattern: str = Field(
         default="**/*.h5",
         description="Glob for the batch files under 'directory'.",
+    )
+    entity: Literal["row", "file"] = Field(
+        default="row",
+        description="What one entity is. 'row': entity i is row i of every artifact, so a "
+        "file of N rows registers N entities. 'file': each file is one entity whose "
+        "artifacts keep their leading axis, for data a loader streams file by file rather "
+        "than queries row by row (millions of rows). Its row count is stamped as 'rows' "
+        "and the per-row parameters are listed once, under 'row_params'.",
     )
     params: ParamsSpec | None = Field(
         default_factory=ParamsSpec,
@@ -239,8 +252,34 @@ class BatchSource(_HDF5SourceBase):
         "file's leading axis (that of the first artifact). Only 1-D datasets of length N "
         "are per-entity values, one per row; 0-dim datasets are broadcast to every entity "
         "in the file; any other member, (N, 1) included, is skipped without a message. "
-        "'null' declares that entities have no parameters (identity becomes provenance).",
+        "'null' declares that entities have no parameters (identity becomes provenance). "
+        "With 'entity: file', the file's own parameters, as for 'files': scalar datasets, "
+        "or attributes with 'from: attrs'; 1-D datasets are not read.",
     )
+    row_params: ParamsSpec | None = Field(
+        default=None,
+        description="'entity: file' only. Where the per-row parameters are: 1-D datasets "
+        "of length N under the group ('recursive' to descend). They are not expanded into "
+        "entities; each one's name, HDF5 path and dtype is recorded once in the dataset's "
+        "field dictionary ('fields' in its metadata), so a loader finds them without a "
+        "naming convention. 'tilewright manifest' also writes them as the dataset's rows "
+        "table (one row per row of every file: uid, file, row, then each row parameter), "
+        "which 'register' attaches to the dataset as the table 'rows', so rows can be "
+        "searched without opening the files.",
+    )
+
+    @model_validator(mode="after")
+    def _row_params_need_file_entities(self):
+        if self.row_params is not None:
+            if self.entity != "file":
+                raise ValueError("'row_params' applies only with 'entity: file'; under "
+                                 "'entity: row' every 1-D dataset in 'params' is already "
+                                 "one value per entity")
+            if self.row_params.from_ == "attrs":
+                raise ValueError("'row_params' reads 1-D datasets, one value per row; an "
+                                 "attribute has one value per file, so it belongs under "
+                                 "'params'")
+        return self
 
 
 class GroupsSource(_HDF5SourceBase):
@@ -356,6 +395,82 @@ class SharedAxisSpec(BaseModel):
     )
 
 
+class Relation(BaseModel):
+    """One link from this dataset to something else: what it was derived from, what
+    generated it, what it is a part of."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    predicate: str = Field(
+        min_length=1,
+        description="How the dataset relates to the object: a prefixed name whose prefix "
+        "is in the vocabulary ('prov:wasDerivedFrom', 'dcterms:isPartOf') or a full IRI. "
+        "An unknown prefix warns.",
+    )
+    object: str = Field(
+        min_length=1,
+        description="What it relates to, as an IRI: a content name "
+        "('ni:///sha-256;...'), a commit or DOI URL, another dataset's identifier.",
+    )
+    properties: dict[str, Any] = Field(
+        default_factory=dict,
+        description="Anything that qualifies the link ({role: prior, path: ...}); kept "
+        "as written.",
+    )
+
+    @model_validator(mode="after")
+    def _names(self):
+        for what in ("predicate", "object"):
+            value = getattr(self, what)
+            if ":" not in value or any(c.isspace() for c in value):
+                raise ValueError(f"{what} {value!r} must be a prefixed name ('prov:used') "
+                                 f"or an IRI, with no spaces")
+        return self
+
+
+class RelationsSpec(BaseModel):
+    """What the dataset is related to. Relations are best written where the
+    data are made, so they can be read from the files (``from_attr``); ``declared`` adds
+    those the files do not carry. Both are merged, one link per predicate and object, and
+    stamped on the dataset as ``relations``."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    from_attr: str | None = Field(
+        default=None,
+        min_length=1,
+        description="Name of an attribute at the root of each data file holding the "
+        "file's relations as a JSON list of {predicate, object, properties}. Read from "
+        "every file and merged; a file without it adds none. The attribute is not read "
+        "as a parameter. Not for a 'table' source.",
+    )
+    declared: list[Relation] = Field(
+        default_factory=list,
+        description="Relations written here, for data whose files carry none.",
+    )
+
+    @model_validator(mode="after")
+    def _something(self):
+        if self.from_attr is None and not self.declared:
+            raise ValueError("needs 'from_attr', 'declared' or both")
+        return self
+
+
+def merge_relations(relations):
+    """One link per (predicate, object) from a list of relation dicts, in first-seen
+    order. Properties are merged key by key: a flag that is true anywhere is true, any
+    other disagreement keeps the first value."""
+    merged = {}
+    for r in relations:
+        link = merged.setdefault((r["predicate"], r["object"]),
+                                 {"predicate": r["predicate"], "object": r["object"]})
+        for k, v in (r.get("properties") or {}).items():
+            props = link.setdefault("properties", {})
+            if k not in props or (v is True and props[k] is False):
+                props[k] = v
+    return list(merged.values())
+
+
 _MIGRATION = {
     "data": "the contract changed: 'data' and 'parameters' are now one 'source' block with "
             "one tag (files | batch | groups | table); see the YAML reference, Migration",
@@ -368,7 +483,7 @@ _MIGRATION = {
 
 class DatasetConfig(BaseModel):
     """A dataset YAML. Top-level keys are exactly label, key, metadata, source, artifacts,
-    shared."""
+    shared, relations."""
 
     model_config = ConfigDict(extra="forbid")
 
@@ -393,6 +508,11 @@ class DatasetConfig(BaseModel):
         default_factory=list,
         description="Arrays shared by every entity, registered once under the dataset.",
     )
+    relations: RelationsSpec | None = Field(
+        default=None,
+        description="What the dataset is related to: read from the files, declared here, "
+        "or both.",
+    )
 
     @model_validator(mode="before")
     @classmethod
@@ -415,6 +535,19 @@ class DatasetConfig(BaseModel):
                 raise ValueError("a 'table' source has no readable arrays: remove 'artifacts'")
         elif not self.artifacts:
             raise ValueError("'artifacts' needs at least one entry")
+        if self.relations is not None:
+            if self.relations.from_attr and self.source.tag == "table":
+                raise ValueError("relations.from_attr reads HDF5 files; a 'table' source "
+                                 "has none, so write its relations under 'declared'")
+            clash = sorted({"relations", "relation_prefixes"}
+                           & set(self.metadata.model_extra or {}))
+            if clash:
+                raise ValueError(f"metadata.{clash[0]} and the top-level 'relations' both "
+                                 f"set the dataset's relations: keep the top-level block")
+        if (getattr(self.source.body, "row_params", None) is not None
+                and any(s.type == "rows" for s in self.shared)):
+            raise ValueError("a shared axis cannot be named 'rows' when 'row_params' is "
+                             "set: the dataset's rows table is registered under that key")
         types = [a.type for a in self.artifacts] + [s.type for s in self.shared]
         dupes = sorted({t for t in types if types.count(t) > 1})
         if dupes:
@@ -497,7 +630,7 @@ def load_dataset(raw):
     before validation, so the mapping the caller holds (and may write back) is
     normalized. Raises ``ContractError`` carrying every problem.
     """
-    from .vocabulary import check, load_vocabulary, resolve_aliases
+    from .vocabulary import check, check_relations, load_vocabulary, resolve_aliases
 
     if not isinstance(raw, dict):
         raise ContractError(["the YAML must be a mapping at the top level"])
@@ -507,15 +640,18 @@ def load_dataset(raw):
         cfg = DatasetConfig.model_validate(raw)
     except ValidationError as exc:
         raise ContractError(render_errors(exc)) from None
-    return cfg, messages + check(cfg.metadata.model_dump(by_alias=True), vocab)
+    messages += check(cfg.metadata.model_dump(by_alias=True), vocab)
+    if cfg.relations is not None:
+        messages += check_relations([r.model_dump() for r in cfg.relations.declared], vocab)
+    return cfg, messages
 
 
 def source_fingerprint(cfg: DatasetConfig):
     """16 hex chars identifying *which data* a YAML describes, independent of its label
     or metadata: the source tag, the directory as the server sees it, the file pattern
-    or table path, the params spec and the identity mode. Two YAMLs for the same files
-    share it; the same label over different files does not (``tilewright register``
-    refuses that)."""
+    or table path, the params spec, the identity mode and, for ``batch``, whether the
+    entity is the file. Two YAMLs for the same files share it; the same label over
+    different files does not (``tilewright register`` refuses that)."""
     body = cfg.source.body
     params = getattr(body, "params", None)
     facts = {
@@ -526,4 +662,7 @@ def source_fingerprint(cfg: DatasetConfig):
         "entity_group": getattr(body, "entity_group", None),
         "identity": str(cfg.source.identity),
     }
+    if getattr(body, "entity", "row") == "file":
+        # Only when set: a batch registered before this key existed keeps its fingerprint.
+        facts["entity"] = "file"
     return hashlib.sha256(json.dumps(facts, sort_keys=True).encode()).hexdigest()[:16]

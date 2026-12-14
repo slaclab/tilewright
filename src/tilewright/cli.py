@@ -44,6 +44,35 @@ def _build_dataset_metadata(cfg):
     return md
 
 
+def _manifest_stamps(ent_path):
+    """What the dataset container carries from the manifest rather than the YAML: the
+    field dictionary (``fields``), for ``entity: file`` the total row count (``rows``),
+    and the dataset's relations with the prefixes they use (``relations``,
+    ``relation_prefixes``). All are read from the Parquet schema metadata ``tilewright manifest``
+    wrote; a manifest from before they existed stamps nothing."""
+    import json
+    import pyarrow.parquet as pq
+
+    meta = pq.read_schema(ent_path).metadata or {}
+    stamps = {}
+    if b"fields" in meta:
+        stamps["fields"] = json.loads(meta[b"fields"])
+    if b"rows" in meta:
+        stamps["rows"] = int(meta[b"rows"])
+    for key in (b"relations", b"relation_prefixes"):
+        if key in meta:
+            stamps[key.decode()] = json.loads(meta[key])
+    return stamps
+
+
+def _rows_table(ent_path):
+    """The rows table ``tilewright manifest`` wrote beside the entity manifest, or None."""
+    from .manifest import ROWS_TABLE
+
+    path = Path(ent_path).parent / ROWS_TABLE
+    return path if path.exists() else None
+
+
 def _find_manifests(config_path, key):
     """The manifest pair for a YAML, or (None, None)."""
     from .manifest import manifest_dir
@@ -120,7 +149,8 @@ def register_main():
     import pyarrow.parquet as pq
     from tilewright.contract import source_fingerprint
     from tilewright.utils import check_server, server_settings
-    from tilewright.register import register_dataset_http, verify_registration_http
+    from tilewright.register import (
+        register_dataset_http, register_rows_table, verify_registration_http)
 
     print("=" * 50)
     print("Register (HTTP)")
@@ -180,7 +210,8 @@ def register_main():
         art_df = pd.read_parquet(art_path)
         artifact_rows[dataset_key] = int(art_df["uid"].notna().sum())
         fingerprint = source_fingerprint(cfg)
-        stamped = (pq.read_schema(ent_path).metadata or {}).get(b"fingerprint", b"").decode()
+        schema_md = pq.read_schema(ent_path).metadata or {}
+        stamped = schema_md.get(b"fingerprint", b"").decode()
         if stamped and stamped != fingerprint:
             print(f"\nERROR: the manifests in {ent_path.parent} were generated from a "
                   f"different source block than {config_path} now has. Run\n"
@@ -202,7 +233,11 @@ def register_main():
         if args.max_entities is not None:
             ent_df = ent_df.head(args.max_entities)
 
-        dataset_metadata = _build_dataset_metadata(cfg)
+        dataset_metadata = {**_build_dataset_metadata(cfg), **_manifest_stamps(ent_path)}
+        # Which TileWright wrote the manifest (#80); older manifests carry neither key.
+        for k in (b"generator_version", b"generator_commit"):
+            if schema_md.get(k):
+                dataset_metadata[k.decode()] = schema_md[k].decode()
 
         kwargs = {}
         if max_workers is not None:
@@ -219,6 +254,11 @@ def register_main():
         except ValueError as e:
             print(f"\nERROR: {e}", file=sys.stderr)
             sys.exit(1)
+        rows_path = _rows_table(ent_path)
+        if rows_path is not None:
+            outcome = register_rows_table(client[dataset_key], rows_path, base_dir,
+                                          server_base_dir=server_base_dir, upload=args.upload)
+            print(f"  Rows table:      {outcome} ('rows', from {rows_path})")
         stale = summary.stale
         if stale:
             print(f"\nERROR: {stale} artifact(s) of '{dataset_key}' changed on disk since they "

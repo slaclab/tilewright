@@ -19,6 +19,7 @@ source:
     ...
 artifacts: [{type, dataset}, ...]
 shared: [{type, dataset}, ...]     # optional
+relations: {from_attr, declared}   # optional
 ```
 
 Unknown keys are rejected everywhere except inside `metadata`, where any key becomes a
@@ -35,6 +36,7 @@ sentence each, as `contract error: <field> <what to do>`.
 | `source` | mapping | **yes** |  | Where the entities come from: one tag. |
 | `artifacts` | list | no |  | Arrays each entity exposes; at least one, except for 'table'. |
 | `shared` | list | no |  | Arrays shared by every entity, registered once under the dataset. |
+| `relations` | mapping | no |  | What the dataset is related to: read from the files, declared here, or both. |
 
 ## `metadata`
 
@@ -45,7 +47,7 @@ to its id, an unknown value warns and registers as written
 | Field | Type | Required | Default | Description |
 |---|---|---|---|---|
 | `method` | list of str | **yes** |  | Scientific methods, e.g. ['RIXS']; at least one. Vocabulary facet. |
-| `data_type` | str | **yes** |  | 'simulation', 'experimental' or 'benchmark'. Vocabulary facet. |
+| `data_type` | str | **yes** |  | What produced the data, e.g. 'simulation' or 'experimental'; the ids are 'data_types' in vocabulary.yml. Vocabulary facet. |
 | `material` | str | **yes** |  | Material or system studied, e.g. 'NiPS3'; 'not_applicable' for non-physical data. Vocabulary facet. |
 | `producer` | str | no |  | Code that produced or reduced the data ('sunny_jl', 'mantid'). Vocabulary facet. |
 | `project` | str | no |  | Project or collaboration ('MAIQMag'). Vocabulary facet. |
@@ -74,7 +76,9 @@ One HDF5 file per entity.
 
 ### `source.batch`
 
-Many entities stacked along axis 0 of each file's datasets; entity i is row i.
+Many entities stacked along axis 0 of each file's datasets. Entity i is row i, or
+    with ``entity: file`` each file is one entity that keeps its rows (the data model
+    page, "An entity is a slice, or a file").
 
 | Field | Type | Required | Default | Description |
 |---|---|---|---|---|
@@ -82,7 +86,9 @@ Many entities stacked along axis 0 of each file's datasets; entity i is row i.
 | `server_base_dir` | str | no |  | The same root as the Tiled server sees it, when its mount differs. Ignored for --upload. |
 | `identity` | <enum 'Identity | no | `params` | How entity uids are computed; see Identity. Write it only to override. |
 | `pattern` | str | no | `**/*.h5` | Glob for the batch files under 'directory'. |
-| `params` | mapping or `null` | no |  | Where the parameters live in each file; default: the root. N is the file's leading axis (that of the first artifact). Only 1-D datasets of length N are per-entity values, one per row; 0-dim datasets are broadcast to every entity in the file; any other member, (N, 1) included, is skipped without a message. 'null' declares that entities have no parameters (identity becomes provenance). |
+| `entity` | `row` \| `file` | no | `row` | What one entity is. 'row': entity i is row i of every artifact, so a file of N rows registers N entities. 'file': each file is one entity whose artifacts keep their leading axis, for data a loader streams file by file rather than queries row by row (millions of rows). Its row count is stamped as 'rows' and the per-row parameters are listed once, under 'row_params'. |
+| `params` | mapping or `null` | no |  | Where the parameters live in each file; default: the root. N is the file's leading axis (that of the first artifact). Only 1-D datasets of length N are per-entity values, one per row; 0-dim datasets are broadcast to every entity in the file; any other member, (N, 1) included, is skipped without a message. 'null' declares that entities have no parameters (identity becomes provenance). With 'entity: file', the file's own parameters, as for 'files': scalar datasets, or attributes with 'from: attrs'; 1-D datasets are not read. |
+| `row_params` | mapping or `null` | no |  | 'entity: file' only. Where the per-row parameters are: 1-D datasets of length N under the group ('recursive' to descend). They are not expanded into entities; each one's name, HDF5 path and dtype is recorded once in the dataset's field dictionary ('fields' in its metadata), so a loader finds them without a naming convention. 'tilewright manifest' also writes them as the dataset's rows table (one row per row of every file: uid, file, row, then each row parameter), which 'register' attaches to the dataset as the table 'rows', so rows can be searched without opening the files. |
 
 ### `source.groups`
 
@@ -118,7 +124,7 @@ labels, stored beside the value and never part of the identity.
 
 | Field | Type | Required | Default | Description |
 |---|---|---|---|---|
-| `group` | str | no |  | One HDF5 group whose fields become flat metadata keys. '/' is the container itself. Default '/' when neither 'group' nor 'groups' is given. |
+| `group` | str | no |  | One HDF5 group whose fields become flat metadata keys. '/' is the entity's own container: the file's root under 'files' and 'batch', the entity group under 'groups'. Default '/' when neither 'group' nor 'groups' is given. |
 | `groups` | dict[str, str] | None | no |  | Several groups, keyed by the name each nests under: {instrument: /entry/instrument, sample: /entry/sample} -> metadata.instrument.Ei, metadata.sample.mass; queryable as Key('instrument.Ei'). |
 | `from` | `datasets` \| `attrs` | no | `datasets` | 'datasets': 0-dim and size-1 datasets (shape (1,), as NeXus writes scalars) in the group are parameters (in 'batch', a 1-D dataset of length N is one value per entity). 'attrs': the group's HDF5 attributes are the parameters. |
 | `recursive` | bool | no | `False` | Descend into subgroups, nesting one level per subgroup. |
@@ -158,6 +164,26 @@ container and announced on its metadata as `shared_dataset_<type>`.
 |---|---|---|---|---|
 | `type` | str | **yes** |  | Name of the array; becomes its key under the dataset container. |
 | `dataset` | str | **yes** |  | Absolute HDF5 path (in every source) of an array identical for all entities. Read from the first file that holds it; every other file must agree. |
+
+## `relations`
+
+What the dataset is related to: what it was derived from, what generated it, what it is
+part of ([relations](../explanation/relations.md)). Read from the files, declared in the
+YAML, or both; merged to one link per predicate and object and stamped on the dataset
+container as `relations`, with the vocabulary prefixes they use as `relation_prefixes`.
+
+| Field | Type | Required | Default | Description |
+|---|---|---|---|---|
+| `from_attr` | str | no |  | Name of an attribute at the root of each data file holding the file's relations as a JSON list of {predicate, object, properties}. Read from every file and merged; a file without it adds none. The attribute is not read as a parameter. Not for a 'table' source. |
+| `declared` | list | no |  | Relations written here, for data whose files carry none. |
+
+Each relation, in the files' attribute and under `declared`:
+
+| Field | Type | Required | Default | Description |
+|---|---|---|---|---|
+| `predicate` | str | **yes** |  | How the dataset relates to the object: a prefixed name whose prefix is in the vocabulary ('prov:wasDerivedFrom', 'dcterms:isPartOf') or a full IRI. An unknown prefix warns. |
+| `object` | str | **yes** |  | What it relates to, as an IRI: a content name ('ni:///sha-256;...'), a commit or DOI URL, another dataset's identifier. |
+| `properties` | mapping | no |  | Anything that qualifies the link ({role: prior, path: ...}); kept as written. |
 
 ## Migration from the `data:` / `parameters:` contract
 

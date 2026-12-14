@@ -56,6 +56,17 @@ def nips3_manifests():
     return ent_df, art_df, str(nips3_dir)
 
 
+@pytest.fixture
+def file_entity_manifests():
+    """``entity: file`` manifests: one entity per batch file, full-shape artifacts, no index."""
+    uid = "0123456789abcdef"
+    ent_df = pd.DataFrame([{"uid": uid, "rows": 3, "source_run": "v1"}])
+    art_df = pd.DataFrame([{"uid": uid, "type": "cef", "file": "batch_0/sim.h5",
+                            "dataset": "/cef", "index": None, "file_size": 1, "file_mtime": "t",
+                            "shape": "[3, 5, 2]", "dtype": "float32"}])
+    return ent_df, art_df, "/data/sim"
+
+
 def on_server(art_rows):
     """What ``ent_container.items()`` returns for artifacts already registered from these
     manifest rows: (key, node) pairs whose metadata carries the file stamps."""
@@ -102,6 +113,22 @@ def register_entity(manifests, row=0, dataset_key="TEST_KEY",
         uploads={c.kwargs["key"]: (c.args[0], c.kwargs["metadata"])
                  for c in ent_container.write_array.call_args_list},
     )
+
+
+# ─── batch, entity: file — one file per entity, rows kept ────────────────────
+
+
+class TestFileEntityRegistration:
+
+    def test_rows_stamped_and_no_index_locator(self, file_entity_manifests):
+        reg = register_entity(file_entity_manifests)
+        assert reg.result == (1, 1, 0, 0, 0)
+        assert reg.metadata["rows"] == 3 and reg.metadata["source_run"] == "v1"
+        assert reg.metadata["path_cef"] == "batch_0/sim.h5" and "index_cef" not in reg.metadata
+        source = reg.artifacts["cef"]["data_sources"][0]
+        assert "slice" not in source.parameters          # the whole stacked array
+        assert tuple(source.structure.shape) == (3, 5, 2)
+        assert reg.artifacts["cef"]["metadata"]["shape"] == [3, 5, 2]
 
 
 # ─── VDP-style: one file per entity ──────────────────────────────────────────
@@ -469,6 +496,83 @@ class TestUploadMode:
         assert not reg.uploads
         n_arts = (art_df["uid"] == str(ent_df.iloc[0]["uid"])).sum()
         assert reg.result == (1, 0, 0, n_arts, 0)
+
+
+# ─── Rows table: rows.parquet attached to an entity: file dataset ────────────
+
+
+class TestRowsTable:
+    """`tilewright manifest` writes rows.parquet for `entity: file` + `row_params`;
+    registration attaches it to the dataset container as the table `rows`."""
+
+    @pytest.fixture
+    def rows_setup(self, tmp_path):
+        data = tmp_path / "data"
+        (data / ".tilewright" / "manifests" / "K").mkdir(parents=True)
+        path = data / ".tilewright" / "manifests" / "K" / "rows.parquet"
+        pd.DataFrame({"uid": ["u"] * 3, "file": ["b/sim.h5"] * 3, "row": [0, 1, 2],
+                      "params.J1": [0.1, 0.2, 0.3]}).to_parquet(path, index=False)
+        return path, str(data)
+
+    def _parent(self, existing=None):
+        parent = MagicMock()
+        parent.metadata = {}
+        parent.__contains__.side_effect = lambda k: existing is not None and k == "rows"
+        if existing is not None:
+            parent.__getitem__.return_value.metadata = existing
+        return parent
+
+    def test_external_registers_the_parquet_in_place(self, rows_setup):
+        from tiled.structures.core import StructureFamily
+        from tilewright.register import register_rows_table
+        path, base_dir = rows_setup
+        parent = self._parent()
+        assert register_rows_table(parent, path, base_dir, server_base_dir="/mnt/srv") == "registered"
+        kw = parent.new.call_args.kwargs
+        assert kw["key"] == "rows" and kw["structure_family"] == StructureFamily.table
+        ds = kw["data_sources"][0]
+        assert ds.mimetype == "application/x-parquet"
+        assert ds.assets[0].data_uri == "file://localhost/mnt/srv/.tilewright/manifests/K/rows.parquet"
+        assert ds.structure.columns == ["uid", "file", "row", "params.J1"]
+        assert kw["metadata"]["rows"] == 3 and kw["metadata"]["rows_table"] is True
+        parent.update_metadata.assert_called_once_with({"rows_table": "rows"})
+        parent.write_table.assert_not_called()
+
+    def test_a_table_outside_the_directory_keeps_its_own_path(self, rows_setup, tmp_path, capsys):
+        from tilewright.register import register_rows_table
+        path, _ = rows_setup
+        other = tmp_path / "elsewhere"
+        other.mkdir()
+        parent = self._parent()
+        register_rows_table(parent, path, str(other), server_base_dir="/mnt/srv")
+        uri = parent.new.call_args.kwargs["data_sources"][0].assets[0].data_uri
+        assert uri == f"file://localhost{path.resolve()}"
+        assert "server_base_dir does not apply" in capsys.readouterr().out
+
+    def test_upload_writes_the_table_through_the_server(self, rows_setup):
+        from tilewright.register import register_rows_table
+        path, base_dir = rows_setup
+        parent = self._parent()
+        assert register_rows_table(parent, path, base_dir, upload=True) == "registered"
+        df = parent.write_table.call_args.args[0]
+        assert list(df["params.J1"]) == [0.1, 0.2, 0.3]
+        assert parent.write_table.call_args.kwargs["key"] == "rows"
+        parent.new.assert_not_called()
+
+    def test_same_file_is_left_alone_and_a_changed_one_replaces(self, rows_setup):
+        from tilewright.register import register_rows_table
+        path, base_dir = rows_setup
+        first = self._parent()
+        register_rows_table(first, path, base_dir)
+        stamps = first.new.call_args.kwargs["metadata"]
+        same = self._parent(existing=stamps)
+        assert register_rows_table(same, path, base_dir) == "unchanged"
+        same.new.assert_not_called()
+        same.delete_contents.assert_not_called()
+        changed = self._parent(existing={**stamps, "file_size": 1})
+        assert register_rows_table(changed, path, base_dir) == "replaced"
+        changed.delete_contents.assert_called_once_with("rows", external_only=True)
+        changed.new.assert_called_once()
 
 
 # ─── Shared axes: artifact rows with no uid, registered under the dataset ─────
