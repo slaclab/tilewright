@@ -44,9 +44,12 @@ One row per entity artifact, plus one row per shared axis.
 ## Schema metadata
 
 Both files carry the same keys in their Parquet schema metadata: `generated_at`,
-`generator`, `key`, `source`, `identity`, `fingerprint`, `config_hash`, `entity_count`,
-`artifact_count`, `shared_count`, `fields` (below) and, for `batch` with `entity: file`,
-`rows` (the sum of every file's leading axis). `register` compares `fingerprint` with the
+`generator`, `generator_version`, `generator_commit`, `key`, `source`, `identity`,
+`fingerprint`, `config_hash`, `entity_count`, `artifact_count`, `shared_count`, `fields`
+(below) and, for `batch` with `entity: file`, `rows` (the sum of every file's leading
+axis). `generator_commit` is the git commit TileWright ran from, suffixed `+dirty` when
+its source had uncommitted changes, and empty for an install that is not a checkout.
+`register` compares `fingerprint` with the
 YAML's before it connects, so a manifest generated from a source block the YAML no longer
 has is refused.
 
@@ -115,6 +118,7 @@ list of `{predicate, object, properties}` read from the files and the YAML, and
 container, and `--update` refreshes them.
 
 The dataset container is stamped with `storage`, `fingerprint`, `registered_at`, `label`,
+the manifest's `generator_version` and `generator_commit` (when it carries them),
 one `shared_dataset_<type>` per shared axis, `fields`, `rows` when the manifest carries
 it, and `rows_table` when a rows table is attached. `--update` refreshes `fields` and `rows` from the manifest along with the YAML's
 metadata.
