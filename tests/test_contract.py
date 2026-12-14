@@ -86,6 +86,15 @@ class TestAccepted:
         t = load_dataset(table)[0]
         assert t.source.tag == "table" and t.source.identity == Identity.provenance
 
+    def test_batch_entity_file(self):
+        raw = files_cfg(source={"batch": {"directory": "/d", "pattern": "*.h5", "entity": "file",
+                                          "params": {"from": "attrs"},
+                                          "row_params": {"group": "/params"}}})
+        cfg, _ = load_dataset(raw)
+        assert cfg.source.body.entity == "file" and cfg.source.body.row_params.group == "/params"
+        default, _ = load_dataset(files_cfg(source={"batch": {"directory": "/d"}}))
+        assert default.source.body.entity == "row" and default.source.body.row_params is None
+
     def test_batch_params_null_forces_provenance(self):
         raw = files_cfg(source={"batch": {"directory": "/d", "params": None}})
         cfg, warnings = load_dataset(raw)
@@ -148,6 +157,15 @@ class TestRejected:
                                           "identity": "provenance"}}, artifacts=[])
         assert errors_of(raw) == ["source.table.identity is not a contract key"]
 
+    def test_row_params_need_file_entities(self):
+        raw = files_cfg(source={"batch": {"directory": "/d", "row_params": {"group": "/p"}}})
+        assert any("'row_params' applies only with 'entity: file'" in e for e in errors_of(raw))
+        raw = files_cfg(source={"batch": {"directory": "/d", "entity": "file",
+                                          "row_params": {"group": "/", "from": "attrs"}}})
+        assert any("'row_params' reads 1-D datasets" in e for e in errors_of(raw))
+        raw = files_cfg(source={"batch": {"directory": "/d", "entity": "sample"}})
+        assert any(e.startswith("source.batch.entity must be one of") for e in errors_of(raw))
+
     def test_drifted_key(self):
         errs = errors_of(files_cfg(key="OLD_NAME"))
         assert any("does not match slug(label) 'TEST_FILES'" in e for e in errs)
@@ -208,11 +226,19 @@ class TestKeyAndFingerprint:
         b, _ = load_dataset(raw)
         assert source_fingerprint(a) != source_fingerprint(b)
 
+    def test_fingerprint_sees_file_entities_but_not_the_default(self):
+        base = {"directory": "/d", "pattern": "*.h5"}
+        row, _ = load_dataset(files_cfg(source={"batch": base}))
+        explicit, _ = load_dataset(files_cfg(source={"batch": {**base, "entity": "row"}}))
+        per_file, _ = load_dataset(files_cfg(source={"batch": {**base, "entity": "file"}}))
+        assert source_fingerprint(row) == source_fingerprint(explicit)  # existing batches keep theirs
+        assert source_fingerprint(row) != source_fingerprint(per_file)
+
     # Computed on b268731. A contract change must not re-fingerprint an existing YAML: a
     # changed value here means registered datasets would be refused.
-    GOLDEN = {"batch": "2577590f34841be2", "files": "5dd61ef0e916076d",
-              "files_nexus": "05ba87a48b5c5ce7", "groups": "983ce13fccafbc8e",
-              "table": "fb36ed8c86a417f5"}
+    GOLDEN = {"batch": "2577590f34841be2", "batch_file_entities": "d4d2bb72d87895dc",
+              "files": "5dd61ef0e916076d", "files_nexus": "05ba87a48b5c5ce7",
+              "groups": "983ce13fccafbc8e", "table": "fb36ed8c86a417f5"}
 
     def test_fingerprint_of_every_example_is_pinned(self):
         found = {}
@@ -298,11 +324,83 @@ class TestVocabulary:
         assert raw["metadata"]["method"] is method and method.fa.flow_style()
 
 
+def test_rows_is_not_a_shared_axis_name_beside_a_rows_table():
+    cfg = files_cfg()
+    cfg["source"] = {"batch": {"directory": "/data", "entity": "file",
+                               "row_params": {"group": "/params"}}}
+    cfg["shared"] = [{"type": "rows", "dataset": "/rows"}]
+    with pytest.raises(ContractError, match="a shared axis cannot be named 'rows'"):
+        load_dataset(cfg)
+    del cfg["source"]["batch"]["row_params"]
+    load_dataset(cfg)
+
+
+# ---------------------------------------------------------------------------
+# relations
+# ---------------------------------------------------------------------------
+
+class TestRelations:
+    NI = "ni:///sha-256;hjwcCSZqU_SQSitsG56tXHwhPn62Kz9BfPdn_WLj-eY"
+
+    def test_declared_and_from_attr_are_accepted(self):
+        cfg, warnings = load_dataset(files_cfg(relations={
+            "from_attr": "relations",
+            "declared": [{"predicate": "prov:wasDerivedFrom", "object": self.NI,
+                          "properties": {"role": "prior"}},
+                         {"predicate": "http://purl.org/dc/terms/isPartOf",
+                          "object": "https://doi.org/10.1234/abc"}]}))
+        assert warnings == []
+        assert cfg.relations.from_attr == "relations"
+        assert cfg.relations.declared[0].properties == {"role": "prior"}
+
+    def test_an_unknown_prefix_warns_and_registers(self):
+        _, warnings = load_dataset(files_cfg(relations={"declared": [
+            {"predicate": "foaf:maker", "object": "https://orcid.org/0000-0002-1825-0097"}]}))
+        assert warnings == ["relations: prefix 'foaf:' is not in the vocabulary; predicates "
+                            "using it are registered as written (known: dcterms, prov)"]
+
+    @pytest.mark.parametrize("relations, message", [
+        ({}, "relations: needs 'from_attr', 'declared' or both"),
+        ({"declared": [{"predicate": "derived from", "object": NI}]},
+         "must be a prefixed name ('prov:used') or an IRI, with no spaces"),
+        ({"declared": [{"predicate": "prov:used", "object": "the prior"}]},
+         "object 'the prior' must be a prefixed name"),
+        ({"declared": [{"predicate": "prov:used"}]}, "relations.declared[0].object is required"),
+        ({"declared": [{"predicate": "prov:used", "object": NI, "note": "x"}]},
+         "relations.declared[0].note is not a contract key"),
+    ])
+    def test_malformed_relations_are_contract_errors(self, relations, message):
+        assert any(message in e for e in errors_of(files_cfg(relations=relations)))
+
+    def test_from_attr_needs_hdf5_files(self):
+        raw = {"label": "T", "metadata": dict(META),
+               "source": {"table": {"directory": "/d", "path": "t.csv", "id": "i"}},
+               "relations": {"from_attr": "relations"}}
+        assert any("a 'table' source has none" in e for e in errors_of(raw))
+        raw["relations"] = {"declared": [{"predicate": "prov:used", "object": self.NI}]}
+        load_dataset(raw)
+
+    def test_one_home_for_relations(self):
+        raw = files_cfg(relations={"from_attr": "relations"})
+        raw["metadata"]["relations"] = []
+        assert any("keep the top-level block" in e for e in errors_of(raw))
+
+    def test_merge_is_one_link_per_predicate_and_object(self):
+        from tilewright.contract import merge_relations
+        a = {"predicate": "prov:wasGeneratedBy", "object": "https://x/commit/1"}
+        merged = merge_relations([
+            {**a, "properties": {"dirty": False, "by": "first"}},
+            {"predicate": "prov:used", "object": self.NI},
+            {**a, "properties": {"dirty": True, "by": "second", "n": 2}}])
+        assert merged == [{**a, "properties": {"dirty": True, "by": "first", "n": 2}},
+                          {"predicate": "prov:used", "object": self.NI}]
+
+
 # ---------------------------------------------------------------------------
 # concept budget: growing the contract is a deliberate act
 # ---------------------------------------------------------------------------
 
 def test_concept_budget():
     assert set(DatasetConfig.model_fields) == TOP_LEVEL_KEYS == {
-        "label", "key", "metadata", "source", "artifacts", "shared"}
+        "label", "key", "metadata", "source", "artifacts", "shared", "relations"}
     assert SOURCE_TAGS == ("files", "batch", "groups", "table")

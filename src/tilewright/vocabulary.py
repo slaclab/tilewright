@@ -83,3 +83,30 @@ def check(metadata, vocab):
                                 f"registered as written (known: "
                                 f"{', '.join(sorted(e['id'] for e in entries))})")
     return warnings
+
+
+# A predicate whose text before the first ':' is one of these is a full IRI, not a
+# prefixed name.
+IRI_SCHEMES = frozenset({"http", "https", "urn"})
+
+
+def relation_prefixes(vocab):
+    """``{prefix: namespace IRI}`` for relation predicates."""
+    return dict(vocab.get("prefixes") or {})
+
+
+def prefix_of(predicate):
+    """The prefix of a prefixed name (``prov:used`` -> ``prov``), or None for a full IRI."""
+    prefix = str(predicate).split(":", 1)[0]
+    return None if prefix.lower() in IRI_SCHEMES else prefix
+
+
+def check_relations(relations, vocab):
+    """Warnings for predicates whose prefix is not in the vocabulary. Never raises.
+
+    ``relations`` is a list of ``{predicate, object, ...}`` dicts.
+    """
+    known = relation_prefixes(vocab)
+    unknown = sorted({prefix_of(r["predicate"]) for r in relations} - set(known) - {None})
+    return [f"relations: prefix '{p}:' is not in the vocabulary; predicates using it are "
+            f"registered as written (known: {', '.join(sorted(known))})" for p in unknown]

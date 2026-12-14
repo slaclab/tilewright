@@ -3,7 +3,15 @@
 Reads the contract (``contract.py``), walks the data once, and writes
 ``entities.parquet`` (uid + one column per parameter) and ``artifacts.parquet`` (uid,
 type, file, dataset, index, shape, dtype, ...; a ``shared:`` axis is a row with no uid).
-Shape and dtype are captured here so registration never opens a file.
+Shape and dtype are captured here so registration never opens a file. The schema
+metadata of both files carries a field dictionary (``fields``: one entry per parameter,
+row parameter, artifact and shared axis) that ``register`` stamps on the dataset.
+
+A ``batch`` source with ``entity: file`` and ``row_params`` also gets ``rows.parquet``,
+the rows table: one row per row of every file (``uid`` of its file entity, ``file``,
+``row``, then each row parameter under its field-dictionary name). ``register`` attaches
+it to the dataset as the table ``rows``, so rows stay searchable although the entity is
+the file.
 
 Also the step that derives the catalog key: if the YAML has no ``key:``, slug(label) is
 written into it. Identity follows ADR-0007: parameter-value hash by default, provenance
@@ -36,15 +44,24 @@ import pyarrow.parquet as pq
 from ruamel.yaml import YAML
 from ruamel.yaml.error import YAMLError
 
+from pydantic import ValidationError
+
 from .contract import (
-    ArtifactSpec, ContractError, DatasetConfig, Identity, ParamsSpec, SharedAxisSpec,
-    load_dataset, slugify_key, source_fingerprint,
+    ArtifactSpec, ContractError, DatasetConfig, Identity, ParamsSpec, Relation,
+    SharedAxisSpec, load_dataset, merge_relations, render_errors, slugify_key,
+    source_fingerprint,
 )
+from .vocabulary import check_relations, load_vocabulary, prefix_of, relation_prefixes
 from .utils import ARTIFACT_STANDARD_COLS
 
 # Column order of artifacts.parquet; any further column is metadata on the array node.
 ARTIFACT_COLUMNS = ["uid", "type", "file", "dataset", "index", "file_size", "file_mtime",
                     "shape", "dtype"]
+
+# The rows table of an ``entity: file`` dataset: its file name beside the manifests, and
+# the columns it carries before the row parameters.
+ROWS_TABLE = "rows.parquet"
+ROWS_TABLE_COLUMNS = ("uid", "file", "row")
 
 
 # ---------------------------------------------------------------------------
@@ -150,15 +167,26 @@ def generate_manifests(yaml_path, output_dir=None, append=False):
     output_dir = Path(output_dir) if output_dir else manifest_dir(yaml_path, key)
     output_dir.mkdir(parents=True, exist_ok=True)
 
-    existing_uids = set()
+    existing_uids, old_fields = set(), {}
     ent_path, art_path = output_dir / "entities.parquet", output_dir / "artifacts.parquet"
     if append and ent_path.exists():
         existing_uids = set(pd.read_parquet(ent_path, columns=["uid"])["uid"])
+        old_fields = json.loads((pq.read_schema(ent_path).metadata or {}).get(b"fields", b"{}"))
         print(f"  append: {len(existing_uids)} existing entities will be skipped")
 
     tag, body = cfg.source.tag, cfg.source.body
     identity = cfg.source.identity
-    walker = _Walker(cfg, existing_uids)
+    per_file = tag == "batch" and body.entity == "file"
+    rows_path = output_dir / ROWS_TABLE
+    rows_table = None
+    if per_file and body.row_params is not None:
+        if append and existing_uids and not rows_path.exists():
+            raise ValueError(f"{output_dir} has no {ROWS_TABLE} for the entities already in "
+                             f"the manifest (it was written before rows tables existed); "
+                             f"run 'tilewright manifest' without --append to build it")
+        rows_table = _RowsTable(rows_path, keep=rows_path if append and existing_uids else None)
+    walker = _Walker(cfg, existing_uids, rows_table)
+    files = []
     if tag == "table":
         ent_rows, art_rows, shared_rows = walker.table(), [], []
     else:
@@ -182,6 +210,8 @@ def generate_manifests(yaml_path, output_dir=None, append=False):
         art_df = pd.concat([old_art, art_df], ignore_index=True)
         print(f"  merged: {len(old_ent)} existing + {len(ent_rows)} new entities")
 
+    fields = _field_dictionary(cfg, ent_df, walker.label_keys, art_df, walker.row_fields,
+                               per_row=per_file, old=old_fields)
     meta = {
         b"generated_at": datetime.datetime.now(datetime.timezone.utc).isoformat().encode(),
         b"generator": b"tilewright",
@@ -195,15 +225,69 @@ def generate_manifests(yaml_path, output_dir=None, append=False):
         b"entity_count": str(len(ent_df)).encode(),
         b"artifact_count": str(len(art_rows)).encode(),
         b"shared_count": str(len(shared_rows)).encode(),
+        b"fields": json.dumps(fields).encode(),
     }
+    if cfg.relations is not None:
+        relations, prefixes = _relations(cfg, files, Path(body.directory))
+        meta[b"relations"] = json.dumps(relations).encode()
+        meta[b"relation_prefixes"] = json.dumps(prefixes).encode()
+        print(f"  relations: {len(relations)}"
+              + (f" (read from @{cfg.relations.from_attr} of {len(files)} files)"
+                 if cfg.relations.from_attr else ""))
+    rows = ""
+    if per_file:
+        meta[b"rows"] = str(int(ent_df["rows"].sum())).encode()
+        rows = f" rows={meta[b'rows'].decode()}"
     for df, path in ((ent_df, ent_path), (art_df, art_path)):
         table = pa.Table.from_pandas(df, preserve_index=False)
         table = table.replace_schema_metadata({**(table.schema.metadata or {}), **meta})
         pq.write_table(table, path)
+    if rows_table is not None:
+        written = rows_table.close(meta)
+        print(f"  rows table: {written} rows x {len(walker.row_fields) + 3} columns "
+              f"-> {rows_path.name}")
+    elif rows_path.exists():
+        rows_path.unlink()  # from an earlier run that declared row_params
 
     print(f"dataset={key} entities={len(ent_df)} artifacts={len(art_rows)} "
-          f"shared={len(shared_rows)} -> {output_dir}")
+          f"shared={len(shared_rows)}{rows} -> {output_dir}")
     return str(ent_path), str(art_path)
+
+
+def _relations(cfg, files, root):
+    """The dataset's relations and the vocabulary prefixes they use.
+
+    Those each file carries in its ``relations.from_attr`` root attribute (a JSON list),
+    then the YAML's ``declared`` ones, merged to one link per predicate and object. A file
+    whose attribute is not a list of valid relations is a data error naming the file.
+    """
+    spec, found = cfg.relations, []
+    for h5_path in files if spec.from_attr else []:
+        rel = h5_path.relative_to(root).as_posix()
+        with h5py.File(h5_path, "r") as f:
+            if spec.from_attr not in f.attrs:
+                continue
+            raw = f.attrs[spec.from_attr]
+        try:
+            entries = json.loads(raw.decode() if isinstance(raw, bytes) else str(raw))
+            if not isinstance(entries, list):
+                raise ValueError("not a list")
+            found += [Relation.model_validate(e).model_dump(exclude_defaults=True)
+                      for e in entries]
+        except ValidationError as e:
+            raise ValueError(f"{rel}: attribute '{spec.from_attr}' holds an invalid "
+                             f"relation: {'; '.join(render_errors(e))}") from None
+        except ValueError as e:
+            raise ValueError(f"{rel}: attribute '{spec.from_attr}' must be a JSON list of "
+                             f"{{predicate, object, properties}} ({e})") from None
+    vocab = load_vocabulary()
+    for w in check_relations(found, vocab):
+        print(f"  note: {w}")
+    relations = merge_relations(found + [r.model_dump(exclude_defaults=True)
+                                         for r in spec.declared])
+    known = relation_prefixes(vocab)
+    used = {prefix_of(r["predicate"]) for r in relations}
+    return relations, {p: iri for p, iri in known.items() if p in used}
 
 
 def _find_files(directory, pattern):
@@ -360,11 +444,14 @@ def _attrs(obj, label_of=None, skip=()):
     return out
 
 
-def _read_params(container, spec: ParamsSpec, batch_size=None):
+def _read_params(container, spec: ParamsSpec, batch_size=None, describe=False):
     """One entity's (or one batch file's) parameters from its container.
 
     Returns ``(params, labels)``. ``params`` maps dotted keys (``instrument.Ei``) to values,
     or in batch mode to length-N arrays; ``labels`` are the fields' attribute labels.
+    With ``describe`` (batch mode, ``entity: file``) nothing is read: each 1-D parameter
+    maps to ``{"dataset": <HDF5 path>, "dtype": <numpy dtype>}`` and 0-dim datasets are
+    skipped, since they are the file's own parameters, not per-row ones.
     """
     groups = spec.groups or {"": spec.group or "/"}
     exclude = {p.strip("/") for p in spec.exclude}
@@ -408,10 +495,13 @@ def _read_params(container, spec: ParamsSpec, batch_size=None):
                 # 1-D dataset of length N > 1 is one value per row. With N == 1 a length-1
                 # dataset is both, and both readings give the one row the same value.
                 if obj.ndim == 0 or obj.size == 1:
+                    if describe:
+                        continue
                     val = _to_python(obj[()])
                     out[key] = np.full(batch_size, val) if batch_size else val
                 elif batch_size and obj.ndim == 1 and obj.shape[0] == batch_size:
-                    out[key] = obj[:]
+                    out[key] = ({"dataset": obj.name, "dtype": str(obj.dtype)} if describe
+                                else obj[:])
                 else:
                     continue
                 labels.update(_attrs(obj, label_of=key))
@@ -465,10 +555,76 @@ def _get_artifact(f, path, art: ArtifactSpec, where):
                    f"(mark it 'optional: true' if some entities lack it)")
 
 
+class _RowsTable:
+    """``rows.parquet``: one row per row of every file entity, written a file at a time.
+
+    Columns are ``uid`` (the file entity's), ``file`` (relative to the directory), ``row``
+    (the index along the leading axis), then every row parameter under its
+    field-dictionary name. One row group per file, so memory stays at one file's rows.
+    With ``keep`` (``--append``), the rows of an earlier run are carried over first.
+    """
+
+    def __init__(self, path, keep=None):
+        self.path, self.tmp = Path(path), Path(path).with_suffix(".parquet.tmp")
+        self.keep = keep if keep is not None and Path(keep).exists() else None
+        self.writer, self.count = None, 0
+
+    def _write(self, table):
+        if self.writer is None:
+            self.writer = pq.ParquetWriter(self.tmp, table.schema)
+            if self.keep is not None:
+                old = pq.ParquetFile(self.keep)
+                for i in range(old.num_row_groups):
+                    self._write(self._conform(old.read_row_group(i), "the earlier manifest"))
+        self.writer.write_table(table)
+        self.count += table.num_rows
+
+    def _conform(self, table, where):
+        want = self.writer.schema
+        if set(table.schema.names) != set(want.names):
+            raise ValueError(f"rows table: {where} has columns {sorted(table.schema.names)}, "
+                             f"this run {sorted(want.names)}; run 'tilewright manifest' "
+                             f"without --append to rebuild it")
+        return table.select(want.names).cast(want)
+
+    def add(self, uid, rel, n, datasets):
+        """The rows of one file: ``datasets`` maps a row parameter's name to its 1-D
+        HDF5 dataset."""
+        clash = sorted(set(datasets) & set(ROWS_TABLE_COLUMNS))
+        if clash:
+            raise ValueError(f"{rel}: row parameter(s) {clash} clash with the rows table's "
+                             f"own columns {list(ROWS_TABLE_COLUMNS)}; exclude them under "
+                             f"'row_params' or rename them in the file")
+        cols = {"uid": pa.array([uid] * n, pa.string()), "file": pa.array([rel] * n, pa.string()),
+                "row": pa.array(np.arange(n, dtype=np.int64))}
+        for name, ds in datasets.items():
+            try:
+                cols[name] = pa.array(ds.asstr()[:] if h5py.check_string_dtype(ds.dtype)
+                                      else ds[:])
+            except (pa.ArrowException, TypeError) as e:
+                raise ValueError(f"{rel}: row parameter {name!r} ({ds.name}, dtype "
+                                 f"{ds.dtype}) cannot be a column of the rows table ({e}); "
+                                 f"exclude it under 'row_params'") from None
+        table = pa.table(cols)
+        self._write(table if self.writer is None else self._conform(table, rel))
+
+    def close(self, meta):
+        """Finish the file under its final name; returns the number of rows."""
+        if self.writer is None:
+            if self.keep is None:           # nothing to tabulate, nothing kept
+                self.path.unlink(missing_ok=True)
+            return pq.read_metadata(self.path).num_rows if self.path.exists() else 0
+        self.writer.add_key_value_metadata({k.decode(): v.decode() for k, v in meta.items()})
+        self.writer.close()
+        self.tmp.replace(self.path)
+        return self.count
+
+
 class _Walker:
     """The four source walkers share one way of naming an entity and resolving its uid."""
 
-    def __init__(self, cfg: DatasetConfig, existing_uids):
+    def __init__(self, cfg: DatasetConfig, existing_uids, rows_table=None):
+        self.rows_table = rows_table
         self.cfg = cfg
         self.key = cfg.catalog_key
         self.body = cfg.source.body
@@ -476,6 +632,16 @@ class _Walker:
         self.artifacts = cfg.artifacts
         self.existing = existing_uids
         self.root = Path(self.body.directory)
+        # The root attribute relations are read from is not also a parameter of the file.
+        # A copy: the fingerprint is taken from the spec as written.
+        self.params = getattr(self.body, "params", None)
+        from_attr = cfg.relations.from_attr if cfg.relations is not None else None
+        if (from_attr and self.params is not None and self.params.from_ == "attrs"
+                and cfg.source.tag in ("files", "batch")):
+            self.params = self.params.model_copy(
+                update={"exclude": [*self.params.exclude, f"/{from_attr}"]})
+        self.label_keys = set()      # ``<field>_<attr>`` columns: labels, not parameters
+        self.row_fields = OrderedDict()  # entity: file — the per-row parameters, described once
 
     def uid(self, params, provenance, where):
         if self.identity == Identity.params:
@@ -486,12 +652,15 @@ class _Walker:
             return _params_uid(self.key, params)
         return _uid(f"{self.key}:{provenance}")
 
-    def entity(self, uid, params, labels, provenance, source_group=None):
+    def entity(self, uid, params, labels, provenance, source_group=None, rows=None):
         row = OrderedDict(uid=uid)
         if source_group is not None:
             row["source_group"] = source_group
+        if rows is not None:
+            row["rows"] = rows
         row.update(params)
         row.update(labels)
+        self.label_keys.update(labels)
         row["_provenance"] = provenance  # dropped before writing; used by collision report
         return row
 
@@ -499,7 +668,7 @@ class _Walker:
 
     def files(self, paths):
         ent_rows, art_rows = [], []
-        spec = self.body.params
+        spec = self.params
         for i, h5_path in enumerate(paths):
             rel = h5_path.relative_to(self.root).as_posix()
             with h5py.File(h5_path, "r") as f:
@@ -523,8 +692,13 @@ class _Walker:
     # -- batch ---------------------------------------------------------------
 
     def batch(self, paths):
+        """``entity: row``: one entity per row, artifact shapes with the leading axis
+        dropped and the row in ``index``. ``entity: file``: one entity per file with its
+        full-shape artifacts, the row count in ``rows``, and the per-row parameters
+        described once (``row_fields``) rather than expanded."""
         ent_rows, art_rows = [], []
-        spec = self.body.params
+        spec = self.params
+        per_file = self.body.entity == "file"
         for h5_path in paths:
             rel = h5_path.relative_to(self.root).as_posix()
             fsize, fmtime = _file_fingerprint(h5_path)
@@ -543,7 +717,33 @@ class _Walker:
                         raise ValueError(f"{h5_path}: artifact {art.type!r} has {ds.shape[0]} "
                                          f"rows but {self.artifacts[0].type!r} has {n}; every "
                                          f"artifact's leading axis is the entity axis")
-                    art_info[art.type] = (ds.shape[1:], str(ds.dtype), _attrs(ds, label_of=""))
+                    shape = ds.shape if per_file else ds.shape[1:]
+                    art_info[art.type] = (shape, str(ds.dtype), _attrs(ds, label_of=""))
+                if per_file:
+                    params, labels = (_read_params(f, spec) if spec is not None
+                                      else ({}, {}))
+                    if "rows" in params:
+                        raise ValueError(f"{h5_path}: a parameter named 'rows' clashes with "
+                                         f"the row count 'entity: file' records under that "
+                                         f"name; exclude it or rename it in the file")
+                    if self.body.row_params is not None:
+                        described, _ = _read_params(f, self.body.row_params, batch_size=n,
+                                                    describe=True)
+                        self._record_row_fields(rel, described)
+                    uid = self.uid(params, rel, str(h5_path))
+                    if uid not in self.existing:
+                        ent_rows.append(self.entity(uid, params, labels, rel, rows=n))
+                        if self.rows_table is not None:
+                            self.rows_table.add(uid, rel, n, {
+                                name: f[info["dataset"]] for name, info in described.items()})
+                        for art in self.artifacts:
+                            if art.type in art_info:
+                                shape, dtype, alabels = art_info[art.type]
+                                art_rows.append(_artifact_row(uid, art.type, rel, art.dataset,
+                                                              None, fsize, fmtime, shape, dtype,
+                                                              labels=alabels))
+                    print(f"  {h5_path.name}: 1 entity, {n} rows")
+                    continue
                 columns, labels = (_read_params(f, spec, batch_size=n)
                                    if spec is not None else ({}, {}))
                 for i in range(n):
@@ -562,11 +762,29 @@ class _Walker:
             print(f"  {h5_path.name}: {n} entities")
         return ent_rows, art_rows
 
+    def _record_row_fields(self, rel, described):
+        """The row parameters of one file; every file must describe the same set, since
+        a loader reads them by the names the dataset announces."""
+        if not self.row_fields:
+            self.row_fields.update(described)
+            self._row_fields_from = rel
+            return
+        if described == self.row_fields:
+            return
+        first, here = set(self.row_fields), set(described)
+        diffs = [f"only in {self._row_fields_from}: {sorted(first - here)}" if first - here else "",
+                 f"only in {rel}: {sorted(here - first)}" if here - first else "",
+                 "same names, different dtypes" if first == here else ""]
+        raise ValueError(f"row parameters differ between {self._row_fields_from} and {rel} "
+                         f"({'; '.join(d for d in diffs if d)}); every file must carry the "
+                         f"same row parameters. Exclude the odd ones under 'row_params', "
+                         f"or split the dataset.")
+
     # -- groups --------------------------------------------------------------
 
     def groups(self, paths):
         ent_rows, art_rows = [], []
-        spec = self.body.params
+        spec = self.params
         base = (self.body.entity_group or "").strip("/")
         for h5_path in paths:
             rel = h5_path.relative_to(self.root).as_posix()
@@ -620,6 +838,45 @@ class _Walker:
             ent_rows.append(self.entity(uid, params, {}, i))  # row number, for the report
         print(f"  {path.name}: {len(ent_rows)} rows")
         return ent_rows
+
+
+def _dtype_name(series):
+    """A column's value type for the field dictionary: numpy's name for numbers, the
+    Python type of the first value otherwise (``str``, ``list``, ``bool``)."""
+    values = series.dropna()
+    if len(values) == 0:
+        return "null"
+    if series.dtype != object:
+        return str(series.dtype)
+    return type(values.iloc[0]).__name__
+
+
+def _field_dictionary(cfg, ent_df, label_keys, art_df, row_fields, per_row=False, old=None):
+    """One entry per field a consumer may ask for: ``role`` (parameter, row_parameter,
+    artifact, shared), ``dtype``, and for arrays the declared HDF5 path and the shape of
+    one entity's array (one row's, with ``entity: file``) when it is the same everywhere,
+    else null. Written into both manifests' schema metadata; ``register`` stamps it on
+    the dataset container as ``fields``. Entries of a previous run (``--append``) are kept.
+    """
+    fields = OrderedDict(old or {})
+    skip = {"uid", "source_group", "rows"} | set(label_keys)
+    for col in ent_df.columns:
+        if col in skip or col in fields:
+            continue
+        fields[col] = {"role": "parameter", "dtype": _dtype_name(ent_df[col])}
+    for name, info in row_fields.items():
+        fields[name] = {"role": "row_parameter", **info}
+    for specs, role in ((cfg.artifacts, "artifact"), (cfg.shared, "shared")):
+        for spec in specs:
+            rows = art_df[(art_df["type"] == spec.type)
+                          & (art_df["uid"].isna() if role == "shared" else art_df["uid"].notna())]
+            shapes = {tuple(json.loads(s)[1:] if per_row and role == "artifact" else json.loads(s))
+                      for s in rows["shape"]}
+            dtypes = set(rows["dtype"])
+            fields[spec.type] = {"role": role, "dataset": spec.dataset,
+                                 "shape": list(shapes.pop()) if len(shapes) == 1 else None,
+                                 "dtype": dtypes.pop() if len(dtypes) == 1 else None}
+    return fields
 
 
 def _shared_axis_rows(paths, root, shared: list[SharedAxisSpec]):
