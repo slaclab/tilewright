@@ -4,7 +4,7 @@ These pydantic models are the **contract surface**. An agent or a person learns 
 dataset YAML may contain by reading this file (or the reference page generated from it),
 never by reading the generator. Every field carries a ``description``.
 
-Shape (ADR-0006, ADR-0008): the top level is exactly ``label, key, metadata, source,
+Shape (ADR-0006): the top level is exactly ``label, key, metadata, source,
 artifacts, shared, relations``. ``source`` is a tagged union — one of ``files | batch | groups | table`` — and each
 tag owns only the keys that make sense for it, so an illegal combination cannot be written.
 Closed sections ``forbid`` unknown keys; ``metadata`` allows any extra key (it becomes a
@@ -424,7 +424,7 @@ class Relation(BaseModel):
 
 
 class RelationsSpec(BaseModel):
-    """What the dataset is related to (ADR-0008). Relations are best written where the
+    """What the dataset is related to. Relations are best written where the
     data are made, so they can be read from the files (``from_attr``); ``declared`` adds
     those the files do not carry. Both are merged, one link per predicate and object, and
     stamped on the dataset as ``relations``."""
