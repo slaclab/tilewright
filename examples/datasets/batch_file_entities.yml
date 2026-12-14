@@ -14,7 +14,9 @@
 #
 # Expected: entities = files matched (183), artifacts = entities × 2, rows = Σ leading axes.
 # The dataset's metadata gets 'rows' and a 'fields' dictionary naming every row parameter
-# and artifact with its HDF5 path, dtype and one row's shape.
+# and artifact with its HDF5 path, dtype and one row's shape. Because 'row_params' is set,
+# the manifest also holds rows.parquet (one row per row: uid, file, row, log_probs,
+# params.J1A, ...), registered as the table 'rows' under the dataset.
 
 label: Example Batch File Entities
 key: EXAMPLE_BATCH_FILE_ENTITIES

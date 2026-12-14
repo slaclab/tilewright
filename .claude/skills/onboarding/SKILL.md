@@ -59,7 +59,7 @@ metadata besides the data itself (see Step 2). Don't go looking for more on your
 Explore **only two things**: (a) the data path, and (b) the codebase/context the user
 named in Step 1. Do **not** hunt for context elsewhere in the repo or its history — not the
 `examples/`, not deleted files showing in `git status`, not `git show`/`git log`, not
-`config.yml`'s storage roots, not example keys in `README.md`/`CLAUDE.md`, not old
+`config.yml`'s storage roots, not example keys in `README.md`/`AGENTS.md`, not old
 manifests. Those describe *other* datasets and deployments; copying values from them
 fabricates provenance for this one. If you notice such a file, ignore it and — if it seems
 relevant — *mention* it to the user and let them decide whether to hand it to you.
@@ -106,6 +106,9 @@ say — in **one batched round**, not field-by-field across many turns. Build th
   `metadata` — propose them as `# TODO confirm — "NiPS3" in all 12 files`, mapped onto
   `vocabulary.yml` ids. See `examples/datasets/files_nexus.yml` and
   `docs/explanation/nexus.md`.
+- **If variables carry `scale_factor` / `add_offset` or a `grid_mapping`, the file is
+  CF** (netCDF-4): read "netCDF-4 and CF files" in `docs/ONBOARDING.md` before choosing
+  artifacts and parameters.
 - **Read the codebase / context** to infer metadata (`method`, `data_type`, `material`,
   `producer`, `project`, `facility`, `instrument`, `proposal`). Map values onto canonical
   ids in `vocabulary.yml`; never invent vocabulary. A value with no id is fine — it

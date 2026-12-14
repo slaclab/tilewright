@@ -65,6 +65,14 @@ def _manifest_stamps(ent_path):
     return stamps
 
 
+def _rows_table(ent_path):
+    """The rows table ``tilewright manifest`` wrote beside the entity manifest, or None."""
+    from .manifest import ROWS_TABLE
+
+    path = Path(ent_path).parent / ROWS_TABLE
+    return path if path.exists() else None
+
+
 def _find_manifests(config_path, key):
     """The manifest pair for a YAML, or (None, None)."""
     from .manifest import manifest_dir
@@ -141,7 +149,8 @@ def register_main():
     import pyarrow.parquet as pq
     from tilewright.contract import source_fingerprint
     from tilewright.utils import check_server, server_settings
-    from tilewright.register import register_dataset_http, verify_registration_http
+    from tilewright.register import (
+        register_dataset_http, register_rows_table, verify_registration_http)
 
     print("=" * 50)
     print("Register (HTTP)")
@@ -240,6 +249,11 @@ def register_main():
         except ValueError as e:
             print(f"\nERROR: {e}", file=sys.stderr)
             sys.exit(1)
+        rows_path = _rows_table(ent_path)
+        if rows_path is not None:
+            outcome = register_rows_table(client[dataset_key], rows_path, base_dir,
+                                          server_base_dir=server_base_dir, upload=args.upload)
+            print(f"  Rows table:      {outcome} ('rows', from {rows_path})")
         stale = summary.stale
         if stale:
             print(f"\nERROR: {stale} artifact(s) of '{dataset_key}' changed on disk since they "

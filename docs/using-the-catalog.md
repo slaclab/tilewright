@@ -24,8 +24,12 @@ c = from_uri("<URL>", api_key="<API_KEY>")
 list(c)                                   # dataset keys: ['BROAD_SIGMA', 'LCLS_RIXS_STATIC', ...]
 ds = c["BROAD_SIGMA"]                     # a dataset container
 dict(ds.metadata)                         # facets: method, material, contact, description, ...
-len(ds)                                   # entity count (+ one child per shared axis)
+len(list(ds))                             # entity count (+ one child per shared axis)
 ```
+
+Count the keys rather than calling `len(ds)`: right after a container is iterated or its
+keys listed, `len()` can return a cached lower bound for a moment (101 for a dataset of
+1,862 entities, on Tiled 0.2.18).
 
 Dataset containers sit at the root and everything else is beneath one, so always index
 the dataset first. Datasets are searchable by their facets too:
@@ -176,6 +180,20 @@ with h5py.File(os.path.join(base_dir, file), "r") as f:
     x = f[fields["cef"]["dataset"]][0:1563]
     y = np.stack([f[fields[k]["dataset"]][0:1563] for k in theta], axis=1)
 ```
+
+To find rows rather than stream them, read the dataset's rows table. It is there when
+`ds.metadata.get("rows_table")` is set, with one row per row of every file:
+
+```python
+rows = ds["rows"].read()                  # uid, file, row, then one column per row parameter
+hit = rows[(rows["params.J1A"] > 0.5) & (rows["status.cef"] == 0)]
+for file, idx in hit.groupby("file")["row"]:
+    ...                                   # read those rows of that file, as above
+```
+
+`ds["rows"].read(columns=[...])` fetches only the columns a query needs. Iterating the
+dataset's children visits `rows` (a table) and any shared axes (arrays) as well as the
+entities; `ds.search(...)` on an entity parameter returns entities only.
 
 Read slabs that match the file's HDF5 chunks and each compressed chunk is decompressed
 once per epoch; `h5py.Dataset.chunks` says what they are.

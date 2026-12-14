@@ -223,10 +223,51 @@ class TestBatch:
         assert fields["eloss"] == {"role": "shared", "dataset": "/eloss",
                                    "shape": [5], "dtype": "float64"}
 
+    def test_file_entities_get_a_rows_table(self, tmp_path):
+        cfg = batch_dataset(tmp_path)
+        cfg["source"]["batch"].update(entity="file", row_params={"group": "/params"})
+        for b in range(2):
+            with h5py.File(tmp_path / "sim" / f"batch_{b}" / "sim.h5", "a") as f:
+                f["params"].create_dataset("tag", data=[f"b{b}r{i}" for i in range(3)])
+        ent, _ = run(tmp_path, cfg)
+        path = tmp_path / "manifests" / "BATCH_TEST" / "rows.parquet"
+        rows = pd.read_parquet(path)
+        assert list(rows.columns) == ["uid", "file", "row", "alpha", "beta", "tag"]
+        assert len(rows) == 6 and list(rows["row"]) == [0, 1, 2, 0, 1, 2]
+        assert sorted(rows["alpha"]) == [0, 1, 2, 10, 11, 12]
+        assert list(rows["tag"][:2]) == ["b0r0", "b0r1"]             # strings, not bytes
+        assert "seed" not in rows.columns                            # the file's, on its entity
+        by_file = dict(zip(rows["file"], rows["uid"]))
+        assert set(by_file.values()) == set(ent["uid"]) and set(by_file) == {
+            "batch_0/sim.h5", "batch_1/sim.h5"}
+        meta = pq.read_metadata(path).metadata                       # the manifests' stamps
+        assert meta[b"key"] == b"BATCH_TEST" and meta[b"rows"] == b"6"
+        assert not path.with_suffix(".parquet.tmp").exists()
+
+    def test_rows_table_goes_when_row_params_go(self, tmp_path):
+        cfg = batch_dataset(tmp_path)
+        cfg["source"]["batch"].update(entity="file", row_params={"group": "/params"})
+        run(tmp_path, cfg)
+        path = tmp_path / "manifests" / "BATCH_TEST" / "rows.parquet"
+        assert path.exists()
+        del cfg["source"]["batch"]["row_params"]
+        run(tmp_path, cfg)
+        assert not path.exists()
+
+    def test_rows_table_refuses_a_row_parameter_named_like_its_columns(self, tmp_path):
+        cfg = batch_dataset(tmp_path)
+        cfg["source"]["batch"].update(entity="file", row_params={"group": "/params"})
+        for b in range(2):
+            with h5py.File(tmp_path / "sim" / f"batch_{b}" / "sim.h5", "a") as f:
+                f["params"].create_dataset("row", data=np.arange(3))
+        with pytest.raises(ValueError, match=r"row parameter\(s\) \['row'\] clash"):
+            run(tmp_path, cfg)
+
     def test_file_entities_ignore_row_params_unless_asked(self, tmp_path):
         cfg = batch_dataset(tmp_path)
         cfg["source"]["batch"]["entity"] = "file"
         ent, _ = run(tmp_path, cfg)
+        assert not (tmp_path / "manifests" / "BATCH_TEST" / "rows.parquet").exists()
         fields = json.loads(pq.read_schema(
             tmp_path / "manifests" / "BATCH_TEST" / "entities.parquet").metadata[b"fields"])
         assert "alpha" not in fields and "alpha" not in ent.columns
@@ -282,6 +323,14 @@ class TestBatch:
         assert meta[b"rows"] == b"11" and meta[b"entity_count"] == b"3"
         fields = json.loads(meta[b"fields"])
         assert fields["alpha"]["role"] == "row_parameter" and fields["spectrum"]["shape"] == [5, 2]
+        rows = pd.read_parquet(ent_path.parent / "rows.parquet")       # old rows kept, new added
+        assert len(rows) == 11 and rows["uid"].nunique() == 3
+        assert list(rows["file"].unique()) == ["batch_0/sim.h5", "batch_1/sim.h5", "batch_7/sim.h5"]
+        assert main([str(yaml_path), "--append"]) == 0                 # nothing new: unchanged
+        assert len(pd.read_parquet(ent_path.parent / "rows.parquet")) == 11
+        (ent_path.parent / "rows.parquet").unlink()                    # a pre-rows-table manifest
+        assert main([str(yaml_path), "--append"]) == 1
+        assert "without --append" in capsys.readouterr().err
 
     def _with_relations(self, tmp_path):
         """The batch dataset as file entities whose files carry a `relations` attribute."""

@@ -112,9 +112,15 @@ files, their row counts and the fields, then reads the arrays itself, through th
 slab at a time or straight from the files. The entity is still the unit a query selects,
 by `source_run` or any other per-file parameter; the row is the unit the loader selects.
 
-What is given up: nothing is searchable below the file. That is the point. The per-row
-values stay in the files, where the loader reads them in bulk, instead of in a catalog
-database that would hold them one row at a time.
+What is given up: no row is a catalog node, so the catalog's own search stops at the file.
+The rows stay findable another way. When the YAML declares `row_params`, `tilewright
+manifest` writes the dataset's **rows table**, one Parquet row per row of every file (the
+file entity's `uid`, the `file`, the `row` index, then each row parameter), and `register`
+attaches it to the dataset as the table `rows`. Nine million rows are one columnar file
+instead of nine million containers: a query over it by parameter, status or seed answers
+with the files and row indices to read, without opening an array. The producer writes
+nothing extra; the table is derived from what `row_params` already names, so it cannot
+disagree with the field dictionary.
 
 ## The field dictionary
 

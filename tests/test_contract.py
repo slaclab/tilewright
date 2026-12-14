@@ -324,6 +324,17 @@ class TestVocabulary:
         assert raw["metadata"]["method"] is method and method.fa.flow_style()
 
 
+def test_rows_is_not_a_shared_axis_name_beside_a_rows_table():
+    cfg = files_cfg()
+    cfg["source"] = {"batch": {"directory": "/data", "entity": "file",
+                               "row_params": {"group": "/params"}}}
+    cfg["shared"] = [{"type": "rows", "dataset": "/rows"}]
+    with pytest.raises(ContractError, match="a shared axis cannot be named 'rows'"):
+        load_dataset(cfg)
+    del cfg["source"]["batch"]["row_params"]
+    load_dataset(cfg)
+
+
 # ---------------------------------------------------------------------------
 # relations
 # ---------------------------------------------------------------------------

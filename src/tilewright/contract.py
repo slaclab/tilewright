@@ -77,7 +77,8 @@ class DatasetMetadata(BaseModel):
     )
     data_type: str = Field(
         min_length=1,
-        description="'simulation', 'experimental' or 'benchmark'. Vocabulary facet.",
+        description="What produced the data, e.g. 'simulation' or 'experimental'; the ids "
+        "are 'data_types' in vocabulary.yml. Vocabulary facet.",
     )
     material: str = Field(
         min_length=1,
@@ -134,7 +135,8 @@ class ParamsSpec(BaseModel):
     group: str | None = Field(
         default=None,
         description="One HDF5 group whose fields become flat metadata keys. '/' is the "
-        "container itself. Default '/' when neither 'group' nor 'groups' is given.",
+        "entity's own container: the file's root under 'files' and 'batch', the entity "
+        "group under 'groups'. Default '/' when neither 'group' nor 'groups' is given.",
     )
     groups: dict[str, str] | None = Field(
         default=None,
@@ -260,7 +262,10 @@ class BatchSource(_HDF5SourceBase):
         "of length N under the group ('recursive' to descend). They are not expanded into "
         "entities; each one's name, HDF5 path and dtype is recorded once in the dataset's "
         "field dictionary ('fields' in its metadata), so a loader finds them without a "
-        "naming convention.",
+        "naming convention. 'tilewright manifest' also writes them as the dataset's rows "
+        "table (one row per row of every file: uid, file, row, then each row parameter), "
+        "which 'register' attaches to the dataset as the table 'rows', so rows can be "
+        "searched without opening the files.",
     )
 
     @model_validator(mode="after")
@@ -539,6 +544,10 @@ class DatasetConfig(BaseModel):
             if clash:
                 raise ValueError(f"metadata.{clash[0]} and the top-level 'relations' both "
                                  f"set the dataset's relations: keep the top-level block")
+        if (getattr(self.source.body, "row_params", None) is not None
+                and any(s.type == "rows" for s in self.shared)):
+            raise ValueError("a shared axis cannot be named 'rows' when 'row_params' is "
+                             "set: the dataset's rows table is registered under that key")
         types = [a.type for a in self.artifacts] + [s.type for s in self.shared]
         dupes = sorted({t for t in types if types.count(t) > 1})
         if dupes:
