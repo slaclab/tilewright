@@ -7,6 +7,12 @@ Shape and dtype are captured here so registration never opens a file. The schema
 metadata of both files carries a field dictionary (``fields``: one entry per parameter,
 row parameter, artifact and shared axis) that ``register`` stamps on the dataset.
 
+A ``batch`` source with ``entity: file`` and ``row_params`` also gets ``rows.parquet``,
+the rows table: one row per row of every file (``uid`` of its file entity, ``file``,
+``row``, then each row parameter under its field-dictionary name). ``register`` attaches
+it to the dataset as the table ``rows``, so rows stay searchable although the entity is
+the file.
+
 Also the step that derives the catalog key: if the YAML has no ``key:``, slug(label) is
 written into it. Identity follows ADR-0007: parameter-value hash by default, provenance
 hash on request or when there are no parameters; duplicate uids are a hard error here,
@@ -44,6 +50,11 @@ from .utils import ARTIFACT_STANDARD_COLS
 # Column order of artifacts.parquet; any further column is metadata on the array node.
 ARTIFACT_COLUMNS = ["uid", "type", "file", "dataset", "index", "file_size", "file_mtime",
                     "shape", "dtype"]
+
+# The rows table of an ``entity: file`` dataset: its file name beside the manifests, and
+# the columns it carries before the row parameters.
+ROWS_TABLE = "rows.parquet"
+ROWS_TABLE_COLUMNS = ("uid", "file", "row")
 
 
 # ---------------------------------------------------------------------------
@@ -158,7 +169,16 @@ def generate_manifests(yaml_path, output_dir=None, append=False):
 
     tag, body = cfg.source.tag, cfg.source.body
     identity = cfg.source.identity
-    walker = _Walker(cfg, existing_uids)
+    per_file = tag == "batch" and body.entity == "file"
+    rows_path = output_dir / ROWS_TABLE
+    rows_table = None
+    if per_file and body.row_params is not None:
+        if append and existing_uids and not rows_path.exists():
+            raise ValueError(f"{output_dir} has no {ROWS_TABLE} for the entities already in "
+                             f"the manifest (it was written before rows tables existed); "
+                             f"run 'tilewright manifest' without --append to build it")
+        rows_table = _RowsTable(rows_path, keep=rows_path if append and existing_uids else None)
+    walker = _Walker(cfg, existing_uids, rows_table)
     if tag == "table":
         ent_rows, art_rows, shared_rows = walker.table(), [], []
     else:
@@ -182,7 +202,6 @@ def generate_manifests(yaml_path, output_dir=None, append=False):
         art_df = pd.concat([old_art, art_df], ignore_index=True)
         print(f"  merged: {len(old_ent)} existing + {len(ent_rows)} new entities")
 
-    per_file = tag == "batch" and body.entity == "file"
     fields = _field_dictionary(cfg, ent_df, walker.label_keys, art_df, walker.row_fields,
                                per_row=per_file, old=old_fields)
     meta = {
@@ -206,6 +225,12 @@ def generate_manifests(yaml_path, output_dir=None, append=False):
         table = pa.Table.from_pandas(df, preserve_index=False)
         table = table.replace_schema_metadata({**(table.schema.metadata or {}), **meta})
         pq.write_table(table, path)
+    if rows_table is not None:
+        written = rows_table.close(meta)
+        print(f"  rows table: {written} rows x {len(walker.row_fields) + 3} columns "
+              f"-> {rows_path.name}")
+    elif rows_path.exists():
+        rows_path.unlink()  # from an earlier run that declared row_params
 
     print(f"dataset={key} entities={len(ent_df)} artifacts={len(art_rows)} "
           f"shared={len(shared_rows)}{rows} -> {output_dir}")
@@ -456,10 +481,76 @@ def _get_artifact(f, path, art: ArtifactSpec, where):
                    f"(mark it 'optional: true' if some entities lack it)")
 
 
+class _RowsTable:
+    """``rows.parquet``: one row per row of every file entity, written a file at a time.
+
+    Columns are ``uid`` (the file entity's), ``file`` (relative to the directory), ``row``
+    (the index along the leading axis), then every row parameter under its
+    field-dictionary name. One row group per file, so memory stays at one file's rows.
+    With ``keep`` (``--append``), the rows of an earlier run are carried over first.
+    """
+
+    def __init__(self, path, keep=None):
+        self.path, self.tmp = Path(path), Path(path).with_suffix(".parquet.tmp")
+        self.keep = keep if keep is not None and Path(keep).exists() else None
+        self.writer, self.count = None, 0
+
+    def _write(self, table):
+        if self.writer is None:
+            self.writer = pq.ParquetWriter(self.tmp, table.schema)
+            if self.keep is not None:
+                old = pq.ParquetFile(self.keep)
+                for i in range(old.num_row_groups):
+                    self._write(self._conform(old.read_row_group(i), "the earlier manifest"))
+        self.writer.write_table(table)
+        self.count += table.num_rows
+
+    def _conform(self, table, where):
+        want = self.writer.schema
+        if set(table.schema.names) != set(want.names):
+            raise ValueError(f"rows table: {where} has columns {sorted(table.schema.names)}, "
+                             f"this run {sorted(want.names)}; run 'tilewright manifest' "
+                             f"without --append to rebuild it")
+        return table.select(want.names).cast(want)
+
+    def add(self, uid, rel, n, datasets):
+        """The rows of one file: ``datasets`` maps a row parameter's name to its 1-D
+        HDF5 dataset."""
+        clash = sorted(set(datasets) & set(ROWS_TABLE_COLUMNS))
+        if clash:
+            raise ValueError(f"{rel}: row parameter(s) {clash} clash with the rows table's "
+                             f"own columns {list(ROWS_TABLE_COLUMNS)}; exclude them under "
+                             f"'row_params' or rename them in the file")
+        cols = {"uid": pa.array([uid] * n, pa.string()), "file": pa.array([rel] * n, pa.string()),
+                "row": pa.array(np.arange(n, dtype=np.int64))}
+        for name, ds in datasets.items():
+            try:
+                cols[name] = pa.array(ds.asstr()[:] if h5py.check_string_dtype(ds.dtype)
+                                      else ds[:])
+            except (pa.ArrowException, TypeError) as e:
+                raise ValueError(f"{rel}: row parameter {name!r} ({ds.name}, dtype "
+                                 f"{ds.dtype}) cannot be a column of the rows table ({e}); "
+                                 f"exclude it under 'row_params'") from None
+        table = pa.table(cols)
+        self._write(table if self.writer is None else self._conform(table, rel))
+
+    def close(self, meta):
+        """Finish the file under its final name; returns the number of rows."""
+        if self.writer is None:
+            if self.keep is None:           # nothing to tabulate, nothing kept
+                self.path.unlink(missing_ok=True)
+            return pq.read_metadata(self.path).num_rows if self.path.exists() else 0
+        self.writer.add_key_value_metadata({k.decode(): v.decode() for k, v in meta.items()})
+        self.writer.close()
+        self.tmp.replace(self.path)
+        return self.count
+
+
 class _Walker:
     """The four source walkers share one way of naming an entity and resolving its uid."""
 
-    def __init__(self, cfg: DatasetConfig, existing_uids):
+    def __init__(self, cfg: DatasetConfig, existing_uids, rows_table=None):
+        self.rows_table = rows_table
         self.cfg = cfg
         self.key = cfg.catalog_key
         self.body = cfg.source.body
@@ -560,6 +651,9 @@ class _Walker:
                     uid = self.uid(params, rel, str(h5_path))
                     if uid not in self.existing:
                         ent_rows.append(self.entity(uid, params, labels, rel, rows=n))
+                        if self.rows_table is not None:
+                            self.rows_table.add(uid, rel, n, {
+                                name: f[info["dataset"]] for name, info in described.items()})
                         for art in self.artifacts:
                             if art.type in art_info:
                                 shape, dtype, alabels = art_info[art.type]

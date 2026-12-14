@@ -498,6 +498,83 @@ class TestUploadMode:
         assert reg.result == (1, 0, 0, n_arts, 0)
 
 
+# ─── Rows table: rows.parquet attached to an entity: file dataset ────────────
+
+
+class TestRowsTable:
+    """`tilewright manifest` writes rows.parquet for `entity: file` + `row_params`;
+    registration attaches it to the dataset container as the table `rows`."""
+
+    @pytest.fixture
+    def rows_setup(self, tmp_path):
+        data = tmp_path / "data"
+        (data / ".tilewright" / "manifests" / "K").mkdir(parents=True)
+        path = data / ".tilewright" / "manifests" / "K" / "rows.parquet"
+        pd.DataFrame({"uid": ["u"] * 3, "file": ["b/sim.h5"] * 3, "row": [0, 1, 2],
+                      "params.J1": [0.1, 0.2, 0.3]}).to_parquet(path, index=False)
+        return path, str(data)
+
+    def _parent(self, existing=None):
+        parent = MagicMock()
+        parent.metadata = {}
+        parent.__contains__.side_effect = lambda k: existing is not None and k == "rows"
+        if existing is not None:
+            parent.__getitem__.return_value.metadata = existing
+        return parent
+
+    def test_external_registers_the_parquet_in_place(self, rows_setup):
+        from tiled.structures.core import StructureFamily
+        from tilewright.register import register_rows_table
+        path, base_dir = rows_setup
+        parent = self._parent()
+        assert register_rows_table(parent, path, base_dir, server_base_dir="/mnt/srv") == "registered"
+        kw = parent.new.call_args.kwargs
+        assert kw["key"] == "rows" and kw["structure_family"] == StructureFamily.table
+        ds = kw["data_sources"][0]
+        assert ds.mimetype == "application/x-parquet"
+        assert ds.assets[0].data_uri == "file://localhost/mnt/srv/.tilewright/manifests/K/rows.parquet"
+        assert ds.structure.columns == ["uid", "file", "row", "params.J1"]
+        assert kw["metadata"]["rows"] == 3 and kw["metadata"]["rows_table"] is True
+        parent.update_metadata.assert_called_once_with({"rows_table": "rows"})
+        parent.write_table.assert_not_called()
+
+    def test_a_table_outside_the_directory_keeps_its_own_path(self, rows_setup, tmp_path, capsys):
+        from tilewright.register import register_rows_table
+        path, _ = rows_setup
+        other = tmp_path / "elsewhere"
+        other.mkdir()
+        parent = self._parent()
+        register_rows_table(parent, path, str(other), server_base_dir="/mnt/srv")
+        uri = parent.new.call_args.kwargs["data_sources"][0].assets[0].data_uri
+        assert uri == f"file://localhost{path.resolve()}"
+        assert "server_base_dir does not apply" in capsys.readouterr().out
+
+    def test_upload_writes_the_table_through_the_server(self, rows_setup):
+        from tilewright.register import register_rows_table
+        path, base_dir = rows_setup
+        parent = self._parent()
+        assert register_rows_table(parent, path, base_dir, upload=True) == "registered"
+        df = parent.write_table.call_args.args[0]
+        assert list(df["params.J1"]) == [0.1, 0.2, 0.3]
+        assert parent.write_table.call_args.kwargs["key"] == "rows"
+        parent.new.assert_not_called()
+
+    def test_same_file_is_left_alone_and_a_changed_one_replaces(self, rows_setup):
+        from tilewright.register import register_rows_table
+        path, base_dir = rows_setup
+        first = self._parent()
+        register_rows_table(first, path, base_dir)
+        stamps = first.new.call_args.kwargs["metadata"]
+        same = self._parent(existing=stamps)
+        assert register_rows_table(same, path, base_dir) == "unchanged"
+        same.new.assert_not_called()
+        same.delete_contents.assert_not_called()
+        changed = self._parent(existing={**stamps, "file_size": 1})
+        assert register_rows_table(changed, path, base_dir) == "replaced"
+        changed.delete_contents.assert_called_once_with("rows", external_only=True)
+        changed.new.assert_called_once()
+
+
 # ─── Shared axes: artifact rows with no uid, registered under the dataset ─────
 
 

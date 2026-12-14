@@ -38,6 +38,11 @@ file per entity), `batch` (stacked on axis 0), `groups` (one group per entity), 
 **Row parameter**: a 1-D dataset with one value per row of a file entity (`row_params`).
 Listed in the field dictionary, never expanded into entities.
 
+**Rows table**: `rows.parquet`, written by `tilewright manifest` for file entities with
+row parameters: one row per row of every file (`uid`, `file`, `row`, the row parameters).
+Registered as the table `rows` under the dataset, so rows are searchable although the
+entity is the file. Derived, never authored. _Avoid_: row manifest, sidecar.
+
 **Field dictionary**: `fields`, stamped on the dataset: one entry per parameter, row
 parameter, artifact and shared axis, with role, dtype, HDF5 path and shape. What a
 consumer reads before opening a file.

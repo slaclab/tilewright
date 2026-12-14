@@ -43,15 +43,18 @@ import time
 from collections import namedtuple
 from collections.abc import Mapping
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from pathlib import Path
 
 import h5py
 import hdf5plugin  # noqa: F401  registers the filters h5py lacks (LZ4, Bitshuffle, ...)
 import numpy as np
 import pandas as pd
+import pyarrow.parquet as pq
 from dask.array.core import normalize_chunks
 from tiled.structures.array import ArrayStructure, BuiltinDtype
 from tiled.structures.core import StructureFamily
 from tiled.structures.data_source import Asset, DataSource, Management
+from tiled.structures.table import TableStructure
 
 from .utils import (
     FINGERPRINT_KEY,
@@ -376,6 +379,68 @@ def _register_artifact(container, art_row, art_columns, base_dir, server_base_di
         )
 
 
+ROWS_TABLE_KEY = "rows"
+
+
+def register_rows_table(parent, rows_path, base_dir, server_base_dir=None, upload=False):
+    """Attach a dataset's rows table (``rows.parquet`` from ``tilewright manifest``) as
+    the table node ``rows`` under its container. Returns "registered", "replaced" or
+    "unchanged".
+
+    Pointer transport registers the Parquet file in place, so the server must be able to
+    read it: a file under ``base_dir`` is named through ``server_base_dir`` like the
+    arrays, any other by its own path. ``upload`` writes the table through the server.
+    The node carries the file's size and modification time; a table that differs from the
+    registered one (new files appended, the manifest rebuilt) replaces it, since the
+    table is derived from the files and holds nothing of its own. The container's
+    metadata gets ``rows_table: rows``, which is how a reader learns the table is there.
+    """
+    rows_path = Path(rows_path).resolve()
+    st = rows_path.stat()
+    schema = pq.read_schema(rows_path)
+    metadata = {
+        "rows_table": True,
+        "description": "One row per row of every file entity; 'uid' is the entity's key, "
+                       "'row' the index along its arrays' leading axis.",
+        "rows": pq.read_metadata(rows_path).num_rows,
+        "columns": list(schema.names),
+        "file_size": st.st_size,
+        "file_mtime": datetime.datetime.fromtimestamp(
+            st.st_mtime, tz=datetime.timezone.utc).isoformat(),
+    }
+    outcome = "registered"
+    if dict(parent.metadata).get("rows_table") != ROWS_TABLE_KEY:
+        parent.update_metadata({"rows_table": ROWS_TABLE_KEY})
+    if ROWS_TABLE_KEY in parent:
+        theirs = dict(parent[ROWS_TABLE_KEY].metadata)
+        if all(theirs.get(k) == metadata[k] for k in ("file_size", "file_mtime")):
+            return "unchanged"
+        parent.delete_contents(ROWS_TABLE_KEY, external_only=not upload)
+        outcome = "replaced"
+    if upload:
+        parent.write_table(pq.read_table(rows_path).to_pandas(), key=ROWS_TABLE_KEY,
+                           metadata=metadata)
+        return outcome
+    path = str(rows_path)
+    base = str(Path(base_dir).resolve())
+    if server_base_dir and path.startswith(base + os.sep):
+        path = os.path.join(server_base_dir, os.path.relpath(path, base))
+    elif server_base_dir:
+        print(f"  NOTE rows table: {path} is outside the dataset's directory, so "
+              f"server_base_dir does not apply to it; the server must read it at that path")
+    data_source = DataSource(
+        mimetype="application/x-parquet",
+        assets=[Asset(data_uri=f"file://localhost{path}", is_directory=False,
+                      parameter="data_uris", num=0)],
+        structure_family=StructureFamily.table,
+        structure=TableStructure.from_schema(schema.remove_metadata(), npartitions=1),
+        management=Management.external,
+    )
+    parent.new(structure_family=StructureFamily.table, data_sources=[data_source],
+               key=ROWS_TABLE_KEY, metadata=metadata)
+    return outcome
+
+
 class RegisterSummary(namedtuple(
         "RegisterSummary", "entities artifacts skipped failed shared_added shared_skipped stale")):
     """What one ``register_dataset_http`` run did. ``stale`` counts artifacts already on
@@ -639,6 +704,9 @@ def _verify_dataset(client, ds_key, artifact_rows=None):
     shared_keys = {k.removeprefix("shared_dataset_")
                    for k in ds_meta if k.startswith("shared_dataset_")}
     all_keys = list(ds.keys())
+    if ds_meta.get("rows_table") == ROWS_TABLE_KEY and ROWS_TABLE_KEY in all_keys:
+        all_keys.remove(ROWS_TABLE_KEY)
+        print(f"  rows table: '{ROWS_TABLE_KEY}' ({ds[ROWS_TABLE_KEY].metadata.get('rows')} rows)")
     ent_keys = [k for k in all_keys if k not in shared_keys]
     found_shared = [k for k in all_keys if k in shared_keys]
     if shared_keys:

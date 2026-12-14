@@ -1,12 +1,14 @@
 # The Parquet manifest
 
-`tilewright manifest` writes two Parquet files per dataset; `tilewright register` reads
-them and nothing else. They are the contract between the two halves of the pipeline.
+`tilewright manifest` writes two Parquet files per dataset, and a third for file entities
+with row parameters; `tilewright register` reads them and nothing else. They are the
+contract between the two halves of the pipeline.
 
 ```
 <data root>/.tilewright/manifests/<KEY>/
 ├── entities.parquet
-└── artifacts.parquet
+├── artifacts.parquet
+└── rows.parquet          # only with entity: file and row_params
 ```
 
 ## `entities.parquet`
@@ -82,9 +84,31 @@ Registration stamps locator keys onto each entity's metadata, one set per artifa
 | `dataset_<type>` | the manifest's `dataset` |
 | `index_<type>` | the manifest's `index`; absent for non-batch sources |
 
+## `rows.parquet`
+
+The rows table, written for a `batch` source with `entity: file` and `row_params`: one row
+per row of every file, one row group per file.
+
+| Column | Description |
+|---|---|
+| `uid` | The uid of the file entity the row belongs to (the same value as in `entities.parquet`) |
+| `file` | The file, relative to the source's `directory` |
+| `row` | The row's index along the leading axis of the file's arrays |
+| *(one per row parameter)* | The values of each 1-D dataset `row_params` finds, under the name the field dictionary gives it (`params.J1A`); strings are decoded |
+
+`register` attaches it to the dataset as the table node `rows` and stamps
+`rows_table: rows` on the dataset container. With pointer transport the Parquet file is
+registered where it is, so it must sit where the server can read it: a manifest directory
+under the source's `directory` is named through `server_base_dir` like the arrays.
+`--upload` writes the table through the server. A rows table that changed since it was
+registered (`--append`, a rebuilt manifest) replaces the node; an unchanged one is left
+alone. `--append` needs the earlier `rows.parquet`; a manifest from before rows tables
+existed is rebuilt without `--append`. The file's footer carries the same keys as the
+other two manifests' schema metadata.
+
 They make provenance searchable and are what `tilewright.client.locate` reads
 ([How to read a registered catalog](../using-the-catalog.md#read-the-files-directly)).
 The dataset container is stamped with `storage`, `fingerprint`, `registered_at`, `label`,
-one `shared_dataset_<type>` per shared axis, `fields`, and `rows` when the manifest carries
-it. `--update` refreshes `fields` and `rows` from the manifest along with the YAML's
+one `shared_dataset_<type>` per shared axis, `fields`, `rows` when the manifest carries
+it, and `rows_table` when a rows table is attached. `--update` refreshes `fields` and `rows` from the manifest along with the YAML's
 metadata.

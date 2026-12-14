@@ -259,7 +259,10 @@ class BatchSource(_HDF5SourceBase):
         "of length N under the group ('recursive' to descend). They are not expanded into "
         "entities; each one's name, HDF5 path and dtype is recorded once in the dataset's "
         "field dictionary ('fields' in its metadata), so a loader finds them without a "
-        "naming convention.",
+        "naming convention. 'tilewright manifest' also writes them as the dataset's rows "
+        "table (one row per row of every file: uid, file, row, then each row parameter), "
+        "which 'register' attaches to the dataset as the table 'rows', so rows can be "
+        "searched without opening the files.",
     )
 
     @model_validator(mode="after")
@@ -448,6 +451,10 @@ class DatasetConfig(BaseModel):
                 raise ValueError("a 'table' source has no readable arrays: remove 'artifacts'")
         elif not self.artifacts:
             raise ValueError("'artifacts' needs at least one entry")
+        if (getattr(self.source.body, "row_params", None) is not None
+                and any(s.type == "rows" for s in self.shared)):
+            raise ValueError("a shared axis cannot be named 'rows' when 'row_params' is "
+                             "set: the dataset's rows table is registered under that key")
         types = [a.type for a in self.artifacts] + [s.type for s in self.shared]
         dupes = sorted({t for t in types if types.count(t) > 1})
         if dupes:
