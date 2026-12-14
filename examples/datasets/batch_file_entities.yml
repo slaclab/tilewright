@@ -38,3 +38,10 @@ source:
 artifacts:
   - {type: cef, dataset: /cef}
   - {type: magnon, dataset: /magnon}
+
+# What the dataset came from. The converter that wrote the files recorded it in each file's
+# @relations attribute (a JSON list); 'declared' adds a link the files do not carry.
+relations:
+  from_attr: relations
+  declared:
+    - {predicate: dcterms:isPartOf, object: "https://example.org/maiqmag/challenge-set"}

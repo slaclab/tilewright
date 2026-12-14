@@ -19,6 +19,7 @@ source:
     ...
 artifacts: [{type, dataset}, ...]
 shared: [{type, dataset}, ...]     # optional
+relations: {from_attr, declared}   # optional
 ```
 
 Unknown keys are rejected everywhere except inside `metadata`, where any key becomes a
@@ -35,6 +36,7 @@ sentence each, as `contract error: <field> <what to do>`.
 | `source` | mapping | **yes** |  | Where the entities come from: one tag. |
 | `artifacts` | list | no |  | Arrays each entity exposes; at least one, except for 'table'. |
 | `shared` | list | no |  | Arrays shared by every entity, registered once under the dataset. |
+| `relations` | mapping | no |  | What the dataset is related to: read from the files, declared here, or both. |
 
 ## `metadata`
 
@@ -162,6 +164,26 @@ container and announced on its metadata as `shared_dataset_<type>`.
 |---|---|---|---|---|
 | `type` | str | **yes** |  | Name of the array; becomes its key under the dataset container. |
 | `dataset` | str | **yes** |  | Absolute HDF5 path (in every source) of an array identical for all entities. Read from the first file that holds it; every other file must agree. |
+
+## `relations`
+
+What the dataset is related to: what it was derived from, what generated it, what it is
+part of ([relations](../explanation/relations.md)). Read from the files, declared in the
+YAML, or both; merged to one link per predicate and object and stamped on the dataset
+container as `relations`, with the vocabulary prefixes they use as `relation_prefixes`.
+
+| Field | Type | Required | Default | Description |
+|---|---|---|---|---|
+| `from_attr` | str | no |  | Name of an attribute at the root of each data file holding the file's relations as a JSON list of {predicate, object, properties}. Read from every file and merged; a file without it adds none. The attribute is not read as a parameter. Not for a 'table' source. |
+| `declared` | list | no |  | Relations written here, for data whose files carry none. |
+
+Each relation, in the files' attribute and under `declared`:
+
+| Field | Type | Required | Default | Description |
+|---|---|---|---|---|
+| `predicate` | str | **yes** |  | How the dataset relates to the object: a prefixed name whose prefix is in the vocabulary ('prov:wasDerivedFrom', 'dcterms:isPartOf') or a full IRI. An unknown prefix warns. |
+| `object` | str | **yes** |  | What it relates to, as an IRI: a content name ('ni:///sha-256;...'), a commit or DOI URL, another dataset's identifier. |
+| `properties` | mapping | no |  | Anything that qualifies the link ({role: prior, path: ...}); kept as written. |
 
 ## Migration from the `data:` / `parameters:` contract
 

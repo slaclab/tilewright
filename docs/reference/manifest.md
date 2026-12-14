@@ -84,6 +84,12 @@ Registration stamps locator keys onto each entity's metadata, one set per artifa
 
 They make provenance searchable and are what `tilewright.client.locate` reads
 ([How to read a registered catalog](../using-the-catalog.md#read-the-files-directly)).
+A YAML with `relations` adds two keys to that schema metadata: `relations`, the merged
+list of `{predicate, object, properties}` read from the files and the YAML, and
+`relation_prefixes`, the vocabulary prefixes those predicates use
+([relations](../explanation/relations.md)). `register` stamps both on the dataset
+container, and `--update` refreshes them.
+
 The dataset container is stamped with `storage`, `fingerprint`, `registered_at`, `label`,
 one `shared_dataset_<type>` per shared axis, `fields`, and `rows` when the manifest carries
 it. `--update` refreshes `fields` and `rows` from the manifest along with the YAML's

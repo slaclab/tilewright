@@ -46,8 +46,9 @@ def _build_dataset_metadata(cfg):
 
 def _manifest_stamps(ent_path):
     """What the dataset container carries from the manifest rather than the YAML: the
-    field dictionary (``fields``) and, for ``entity: file``, the total row count
-    (``rows``). Both are read from the Parquet schema metadata ``tilewright manifest``
+    field dictionary (``fields``), for ``entity: file`` the total row count (``rows``),
+    and the dataset's relations with the prefixes they use (``relations``,
+    ``relation_prefixes``). All are read from the Parquet schema metadata ``tilewright manifest``
     wrote; a manifest from before they existed stamps nothing."""
     import json
     import pyarrow.parquet as pq
@@ -58,6 +59,9 @@ def _manifest_stamps(ent_path):
         stamps["fields"] = json.loads(meta[b"fields"])
     if b"rows" in meta:
         stamps["rows"] = int(meta[b"rows"])
+    for key in (b"relations", b"relation_prefixes"):
+        if key in meta:
+            stamps[key.decode()] = json.loads(meta[key])
     return stamps
 
 

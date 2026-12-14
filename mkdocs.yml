@@ -137,6 +137,7 @@ nav:
       - Sources: explanation/sources.md
       - Identity and keys: explanation/identity.md
       - Soft vocabulary: explanation/vocabulary.md
+      - Relations: explanation/relations.md
       - NeXus support: explanation/nexus.md
   - Reference:
       - tilewright command line: reference/cli.md
